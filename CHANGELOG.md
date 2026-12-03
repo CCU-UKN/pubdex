@@ -9,7 +9,7 @@ repository, and prototype functionality included here is not claimed as funded
 work; the entries below describe the funded results built on top of it.
 Background: [Origins and funding](README.md).
 
-## PubDex 0.3.0 — unpublished
+## PubDex 0.3.0 — published 2026-12-03
 
 ### Schema changes
 
@@ -384,6 +384,47 @@ re-apply that file after every restore, puts back the baseline's
 memberships view, date view and canonical view, without the type policy,
 the date readers and the tracking path, while the record lists `0003`,
 `0005` and `0006`; restore it with 0.3.0's.
+
+### Publication
+
+PubDex 0.3.0 was published on 2026-12-03 from commit
+`68778384d4bb40ad5db61d0c27678cd4779d92d4`, tag `v0.3.0`; its release record
+is [`releases/0.3.0/`](releases/0.3.0/release.json), with both image
+digests, the checksum file and the provenance record. Before the tag, all
+eleven stages of the suite passed on 2026-12-03 from a clean clone of that
+commit in 1,742 seconds, with Python 3.11.17, and public CI passed with
+Python 3.11.18 on the pull request's test merge, whose tree is the
+commit's
+([47059591084](https://github.com/CCU-UKN/pubdex/actions/runs/47059591084),
+1,705 seconds), and on the commit itself, pushed to `main`
+([47065995419](https://github.com/CCU-UKN/pubdex/actions/runs/47065995419),
+1,627 seconds). At the tag, `release.sh build` and `verify` passed, and
+`run_stack_acceptance.sh --release` and `run_operator_acceptance.sh` passed
+on the images built there; those images were published unchanged.
+
+After publication, without registry credentials:
+
+- the five files of the release page matched the committed `SHA256SUMS`,
+  and the source archive and chart package built again from the tag, on
+  the same machine with the same tools, were byte-identical to them;
+- both images, pulled by digest with an empty Docker configuration, matched
+  the config digests of the provenance record, and their labels name
+  version 0.3.0 and the release commit; with every local tag of both
+  removed, `run_stack_acceptance.sh --release --pull` passed on them;
+- the published 0.2.0 upgraded to the published 0.3.0, which applied
+  schema changes 0002 to 0006, and its image rollback to 0.2.0 served the
+  publication on that schema: on Compose, with the commands of
+  [`DEPLOYMENT.md`](DEPLOYMENT.md), *Upgrading to a new release*, typed by
+  hand, and in stage 9 with the published 0.3.0 images under test, on
+  Kubernetes 1.37.0 in evaluation and external mode and on the floor,
+  1.35.8, as the namespace-scoped operator;
+- the published 0.1.0 upgraded to the published 0.3.0 on Compose, which
+  applied schema changes 0001 to 0006, and its image rollback to 0.1.0
+  served the publication and ingested on that schema;
+- after each Compose upgrade, *After the upgrade*, steps 2 and 3, ran as
+  reports and step 4 refreshed the serving snapshots; the demonstration's
+  rows carried transform version 1.14.0, and after the rollback that of
+  the release rolled back to.
 
 ## PubDex 0.2.0 — published 2026-11-27
 

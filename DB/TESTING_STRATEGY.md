@@ -2478,7 +2478,7 @@ What has been demonstrated, and what has not:
   3.11.17, including the schema upgrade, test-release rehearsal and upgrades
   and rollbacks on Compose and Kubernetes ([`TASK_2C.md`](../TASK_2C.md),
   *Local verification record*; the final candidate's clean clone, public CI
-  and publication remain pending);
+  and publication are in its *Public CI and the published PubDex release*);
   and there, the three script lines the GitLab example below had then —
   without its installation of pip — run by hand with the variables of a
   branch's first push, on the five-stage suite of task 1b. On Forgejo,

@@ -118,7 +118,7 @@ NLnet project number: 2026-02-585.
 ### Running PubDex as a service
 
 On Linux x86_64, with Docker Engine 28.0.1 or later, except 28.2.0 to
-28.3.2, the Compose plugin 2.24.0 or later and Bash. Version 0.2.0 is public;
+28.3.2, the Compose plugin 2.24.0 or later and Bash. Version 0.3.0 is public;
 [Selecting a published image](DEPLOYMENT.md#selecting-a-published-image)
 shows how to run it without a clone, using both verified image digests.
 Building the images from this checkout also needs Git and Docker's buildx

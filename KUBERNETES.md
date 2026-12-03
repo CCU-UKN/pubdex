@@ -129,7 +129,7 @@ this guide is the detail.
 ## What you need
 
 - **Kubernetes 1.35, 1.36 or 1.37**, the three minor releases the
-  Kubernetes project maintained on 2026-11-24 ([`VERSIONING.md`](VERSIONING.md),
+  Kubernetes project maintained on 2026-12-03 ([`VERSIONING.md`](VERSIONING.md),
   *The Kubernetes window*), with `linux/amd64` nodes.
   `Chart.yaml` sets `kubeVersion: ">=1.35.0-0"`, so Helm refuses older
   clusters. [Supported platforms](#supported-platforms) says which releases
@@ -404,7 +404,7 @@ a machine with Docker that reaches the server:
 ```sh
 docker volume create pubdex-initdb
 docker run --rm --network none -v pubdex-initdb:/var/lib/pubdex/initdb \
-  ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   python -m people_pubs.bootstrap /var/lib/pubdex/initdb
 docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges \
@@ -419,7 +419,7 @@ docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp \
   -e PEOPLE_PUBS_APP_READONLY_PASSWORD_FILE=/run/secrets/pubdex/app_readonly_password \
   -e PEOPLE_PUBS_APP_WRITER_PASSWORD_FILE=/run/secrets/pubdex/app_writer_password \
   -e PEOPLE_PUBS_SETUP_INIT_DIR=/var/lib/pubdex/initdb \
-  ghcr.io/ccu-ukn/pubdex-postgres:0.2.0@sha256:ba88f35fbc031610cf1fc3f0f4f712568a1085360a3ef3a6b585336e3d4eab40 \
+  ghcr.io/ccu-ukn/pubdex-postgres:0.3.0@sha256:2219aae283f6ac433fc897949643fb0deed42b426bcf50e0163ce6adc1472a81 \
   bash /opt/pubdex/setup/external-setup.sh
 docker volume rm pubdex-initdb
 ```
@@ -445,7 +445,7 @@ docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp \
   -e PGUSER=people_db_owner -e PGSSLMODE=verify-full \
   -v "$PWD/ca:/run/pubdex/ca:ro" -e PGSSLROOTCERT=/run/pubdex/ca/ca.crt \
   -e PEOPLE_DB_PASSWORD_FILE=/run/secrets/pubdex-admin/password \
-  ghcr.io/ccu-ukn/pubdex:0.2.0 \
+  ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   python -m people_pubs.schema upgrade
 ```
 
@@ -710,7 +710,7 @@ password file; the command stays on kubectl's command line:
 
 ```sh
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.export_publications > publications.csv
@@ -741,7 +741,7 @@ SET mode = 'allow', types = ARRAY['journal-article'],
     note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
 SQL
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
@@ -755,7 +755,7 @@ kubectl --namespace pubdex exec -i pubdex-postgresql-0 --container postgresql --
   -v note='Reporting board, 2026-12-01: the date a work first appeared counts' \
   -f - < DB/queries/set_canon_date_policy.sql
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
@@ -774,7 +774,7 @@ SET mode = 'allow', types = ARRAY['journal-article'],
     note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
 SQL
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
@@ -782,7 +782,7 @@ psql -X -q -v ON_ERROR_STOP=1 -v mode=online_first \
   -v note='Reporting board, 2026-12-01: the date a work first appeared counts' \
   -f DB/queries/set_canon_date_policy.sql
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
@@ -803,7 +803,7 @@ specification. Give it on standard input to the attached pod instead:
 
 ```sh
 kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
-  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --image=ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155 \
   --override-type=json \
   --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
   -- python -m people_pubs.sync.add_people --csv - < roster.csv

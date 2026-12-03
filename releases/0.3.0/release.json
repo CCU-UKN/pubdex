@@ -1,0 +1,50 @@
+{
+  "version": "0.3.0",
+  "commit": "68778384d4bb40ad5db61d0c27678cd4779d92d4",
+  "tag": "v0.3.0",
+  "published": "2026-12-03",
+  "platform": "linux/amd64",
+  "images": {
+    "application": "ghcr.io/ccu-ukn/pubdex:0.3.0@sha256:01f4e0fee7e6a47456d4cab980aba24f2a50246f8f95a93a4400cfc0ce9a3155",
+    "postgres": "ghcr.io/ccu-ukn/pubdex-postgres:0.3.0@sha256:2219aae283f6ac433fc897949643fb0deed42b426bcf50e0163ce6adc1472a81"
+  },
+  "schema_changes": [
+    {
+      "number": 1,
+      "name": "0001_schema_change_record",
+      "sha256": "0122fd4adcc56272f35685441c659c5380cc586db53b9d091e17f6a055777ccd"
+    },
+    {
+      "number": 2,
+      "name": "0002_backfill_attempts",
+      "sha256": "b773b6271263c28ee333ae8e81120ba6ccd68dbb0f94e8f19da720d9e33df2f0"
+    },
+    {
+      "number": 3,
+      "name": "0003_canon_type_policy",
+      "sha256": "7a49c7af2eb8da642fd7378fe9c40b3721ae06d8248fc3b24f9a000691eeb55e"
+    },
+    {
+      "number": 4,
+      "name": "0004_employment_tracking_policy",
+      "sha256": "c1eb3fb746af3e8f082f54769a403b0e1402cb6ece8f03a83c1b4ac1c5d3304d"
+    },
+    {
+      "number": 5,
+      "name": "0005_publication_dates",
+      "sha256": "4456f1ff2949e3e0cffa7dab63a96b57a23ce88918ca8a48689f7ff401d65f35"
+    },
+    {
+      "number": 6,
+      "name": "0006_canon_tracking",
+      "sha256": "a61242a0988eae8a14a73fe01c53aa1af90b5758b1e272b0b7adbd0861538d36"
+    }
+  ],
+  "transform_version": "1.14.0",
+  "floor": "0.1.0",
+  "chart": {
+    "version": "0.3.0",
+    "commit": "68778384d4bb40ad5db61d0c27678cd4779d92d4",
+    "package": "pubdex-0.3.0.tgz"
+  }
+}

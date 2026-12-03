@@ -353,4 +353,4 @@ longer maintains it.
 
 The dates are those of the Kubernetes project's release information
 (kubernetes.io, *Releases* and *Patch Releases*, and the 1.38 release
-schedule), as read on 2026-11-24.
+schedule), as read on 2026-12-03.
