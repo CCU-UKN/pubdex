@@ -34,8 +34,8 @@ image:
   registry: ghcr.io
   # Default: ccu-ukn/pubdex
   repository: ccu-ukn/pubdex
-  # Default: "0.2.0", the chart's appVersion.
-  tag: "0.2.0"
+  # Default: "0.3.0", the chart's appVersion.
+  tag: "0.3.0"
   # Default: empty; set the application digest from the release record.
   digest: ""
   # Always, IfNotPresent or Never. Default: IfNotPresent.
@@ -48,8 +48,8 @@ postgresImage:
   registry: ghcr.io
   # Default: ccu-ukn/pubdex-postgres
   repository: ccu-ukn/pubdex-postgres
-  # Default: "0.2.0"
-  tag: "0.2.0"
+  # Default: "0.3.0"
+  tag: "0.3.0"
   # Default: empty; set the PostgreSQL digest from the release record.
   digest: ""
   # Default: IfNotPresent.

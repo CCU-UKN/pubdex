@@ -19,6 +19,7 @@ USE_GLOBALS=1
 USE_CURATION=1
 START_POSTGRES=1
 APPLY_RUNTIME_SCHEMA_PATCH=1
+SCHEMA_UPGRADE=1
 ASSUME_YES=0
 
 usage() {
@@ -42,7 +43,10 @@ Options:
   --no-curation          Skip curation JSON import
   --no-start             Do not run "docker compose up -d <service>"
   --no-runtime-schema-patch
-                         Skip applying init/010_ingestion_runtime_schema.sql after restore
+                         Skip applying init/010_ingestion_runtime_schema.sql to a dump
+                         without a record of schema changes (pubdex.schema_changes)
+  --no-schema-upgrade    Skip the schema upgrade (python -m people_pubs.schema upgrade)
+                         after the restore; the database keeps the backup's schema
   -y, --yes              Do not ask for confirmation
   -h, --help             Show this help
 
@@ -86,8 +90,16 @@ matching_companion_file() {
   latest_file "${BACKUP_DIR}/${prefix}_*${suffix}"
 }
 
+dotenv_skipped() {
+  # As people_pubs reads PEOPLE_PUBS_SKIP_DOTENV.
+  case "$(printf '%s' "${PEOPLE_PUBS_SKIP_DOTENV:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
 load_db_env() {
-  if [[ -f "${SCRIPT_DIR}/.env" ]]; then
+  if ! dotenv_skipped && [[ -f "${SCRIPT_DIR}/.env" ]]; then
     set -a
     # shellcheck disable=SC1091
     . "${SCRIPT_DIR}/.env"
@@ -171,6 +183,10 @@ while [[ $# -gt 0 ]]; do
       APPLY_RUNTIME_SCHEMA_PATCH=0
       shift
       ;;
+    --no-schema-upgrade)
+      SCHEMA_UPGRADE=0
+      shift
+      ;;
     -y|--yes)
       ASSUME_YES=1
       shift
@@ -238,9 +254,14 @@ else
   echo "  curation  : (skipped)"
 fi
 if [[ "${APPLY_RUNTIME_SCHEMA_PATCH}" -eq 1 ]]; then
-  echo "  patch     : ${RUNTIME_SCHEMA_PATCH}"
+  echo "  patch     : ${RUNTIME_SCHEMA_PATCH} (only to a dump without a record of schema changes)"
 else
   echo "  patch     : (skipped)"
+fi
+if [[ "${SCHEMA_UPGRADE}" -eq 1 ]]; then
+  echo "  upgrade   : python -m people_pubs.schema upgrade"
+else
+  echo "  upgrade   : (skipped)"
 fi
 
 if [[ "${ASSUME_YES}" -ne 1 ]]; then
@@ -278,9 +299,18 @@ cat "${DUMP_FILE}" | docker exec -i "${CONTAINER}" pg_restore \
   --single-transaction \
   --exit-on-error
 
-if [[ "${APPLY_RUNTIME_SCHEMA_PATCH}" -eq 1 ]]; then
+# A database with a record of schema changes has the baseline complete, and
+# the schema changes it records may redefine the baseline's views: re-applying
+# init/010 would put back the baseline's definitions while the record still
+# lists the changes, so that no schema upgrade ever restores them. Only a dump
+# from before the record existed gets the patch.
+has_record="$(docker exec "${CONTAINER}" psql -X -v ON_ERROR_STOP=1 -U "${DB_USER}" -d "${DB_NAME}" -Atqc \
+  "SELECT to_regclass('pubdex.schema_changes') IS NOT NULL")"
+if [[ "${has_record}" == "t" ]]; then
+  echo "The dump has a record of schema changes: ${RUNTIME_SCHEMA_PATCH##*/} is not re-applied."
+elif [[ "${APPLY_RUNTIME_SCHEMA_PATCH}" -eq 1 ]]; then
   [[ -f "${RUNTIME_SCHEMA_PATCH}" ]] || die "Runtime schema patch not found: ${RUNTIME_SCHEMA_PATCH}"
-  echo "Applying runtime schema patch..."
+  echo "The dump has no record of schema changes: applying the runtime schema patch..."
   cat "${RUNTIME_SCHEMA_PATCH}" | docker exec -i "${CONTAINER}" psql \
     -v ON_ERROR_STOP=1 \
     -U "${DB_USER}" \
@@ -290,6 +320,21 @@ else
   echo "WARNING: runtime schema patch SKIPPED (--no-runtime-schema-patch)." >&2
   echo "WARNING: this database will lack runtime-only objects the current code" >&2
   echo "         expects (e.g. biblio.authorships_curated, publications_canon)." >&2
+fi
+
+# The schema upgrade connects as --db-user to --db-name, with the host, port
+# and password of the environment or .env, as the curation import does.
+if [[ "${SCHEMA_UPGRADE}" -eq 1 ]]; then
+  [[ -x "${PYTHON_BIN}" ]] || die "Python env not found for the schema upgrade: ${PYTHON_BIN}"
+  echo "Bringing ${DB_NAME} to the schema of this checkout (python -m people_pubs.schema upgrade)..."
+  (
+    load_db_env
+    cd "${SCRIPT_DIR}"
+    PEOPLE_DB_DSN="" PGDATABASE="${DB_NAME}" PGUSER="${DB_USER}" "${PYTHON_BIN}" -m people_pubs.schema upgrade
+  )
+else
+  echo "WARNING: schema upgrade SKIPPED (--no-schema-upgrade): ${DB_NAME} keeps the schema of the backup," >&2
+  echo "         which this checkout's application refuses while a schema change of it is outstanding." >&2
 fi
 
 if [[ "${USE_CURATION}" -eq 1 ]]; then

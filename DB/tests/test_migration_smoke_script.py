@@ -648,8 +648,18 @@ def test_the_schema_upgrade_runs_twice_then_status_bound_to_the_disposable_datab
     )
     proc = run.run()
     assert proc.returncode == 0, proc.stderr
-    assert "[4/7] Applying the schema upgrade" in proc.stdout
-    assert "[5/7] Applying the schema upgrade again: nothing is left to do" in proc.stdout
+    # The runtime patch is re-applied twice, both times before the schema
+    # upgrade: re-applied after it, it would undo the views a schema change
+    # redefines.
+    steps = ["[4/7] Re-applying 010_ingestion_runtime_schema.sql (idempotency)",
+             "[5/7] Re-applying it once more after removing the maintenance role",
+             "[6/7] Applying the schema upgrade",
+             "[7/7] Applying the schema upgrade again: nothing is left to do"]
+    positions = [proc.stdout.find(step) for step in steps]
+    assert -1 not in positions and positions == sorted(positions), positions
+    reapplied = [c for c in run.calls() if c[:1] == ["exec"]
+                 and "/docker-entrypoint-initdb.d/010_ingestion_runtime_schema.sql" in c]
+    assert len(reapplied) == 2
     assert "PASS: the schema upgrade applied every schema change of DB/schema/ once" in proc.stdout
     assert proc.stdout.rstrip().endswith("PASS: schema bootstraps from empty DB and the runtime patch is re-runnable.")
     calls = _python_calls(run.script)

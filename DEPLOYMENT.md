@@ -315,9 +315,56 @@ docker compose run --rm ingest python -m people_pubs.sync.attribution_rules set 
 # A roster from the host, on standard input (Importing a roster, below)
 docker compose run --rm -T ingest python -m people_pubs.sync.add_people --csv - < roster.csv
 
+# Which kinds of output and which dates count: the type and date policies (DB/CANON_POLICY.md)
+docker compose exec -T postgres psql -U postgres -d people_db -XAt -v ON_ERROR_STOP=1 \
+    -c 'SELECT mode, cardinality(types) FROM app.canon_type_policy; SELECT mode FROM app.canon_date_policy'
+
 # The canonical list as CSV, written to the host through standard output
 docker compose run --rm -T ingest python -m people_pubs.sync.export_publications > publications.csv
 ```
+
+[`run_operator_acceptance.sh`](run_operator_acceptance.sh), stage 7 of
+`./run_ci_suite.sh`, runs the commands of this block, each with `-T`:
+`attribution_rules set` with `--affiliation` only, the roster import with
+`--no-orcid-lookup`, the policy read query in the `postgres` service and the export. The suite does not
+run `attribution_rules list` in the Compose deployment.
+
+Set the type policy with SQL in the `postgres` service, then refresh:
+
+```bash
+docker compose exec -T postgres psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 <<'SQL'
+UPDATE app.canon_type_policy
+SET mode = 'allow', types = ARRAY['journal-article'],
+    note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
+SQL
+docker compose run --rm -T ingest python -m people_pubs.sync.attribution_rules recompute --refresh-only
+```
+
+Set the date policy by streaming the tracked query
+`DB/queries/set_canon_date_policy.sql` into psql. The query files are in
+neither image. The command below reads the file from a clone, the
+deployment's directory in [The short path](#the-short-path); a deployment
+from published images has no `DB/`, so give the file's path in the source
+of the PubDex release it runs, a clone at the release's tag or its source
+archive `pubdex-<version>-source.tar.gz` ([release record](releases/README.md)):
+
+```bash
+docker compose exec -T postgres psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 \
+    -v mode=online_first \
+    -v note='Reporting board, 2026-12-01: the date a work first appeared counts' \
+    -f - < DB/queries/set_canon_date_policy.sql
+docker compose run --rm -T ingest python -m people_pubs.sync.attribution_rules recompute --refresh-only
+```
+
+Stage 7, step 5, runs both setters above and a refresh after each, then
+restores the default type policy and sets the date policy back to `legacy`,
+with a refresh after each reset. The date query changes exactly one row or
+nothing and prints `CANON_DATE_POLICY result=success mode=… updated_at=…`.
+Use the same query with `-v mode=legacy` and a note recording the withdrawal
+to withdraw the date rule. [`DB/CANON_POLICY.md`](DB/CANON_POLICY.md) gives
+the full rules and the default type list. Take a backup after changing a
+reporting policy ([Backup and restore](#backup-and-restore)); stage 7's
+backup is in step 8.
 
 Provider commands need network access and `PEOPLE_PUBS_CROSSREF_MAILTO` and
 `PEOPLE_PUBS_ORG_PATTERNS` ([Settings](#settings)). The optional keys
@@ -336,12 +383,17 @@ unchanged, and `--csv -` refuses a terminal instead of waiting. A bind mount
 (`-v "$PWD/roster.csv:/data/roster.csv:ro"`, `--csv /data/roster.csv`) fails
 on a private file with `permission denied`; do not loosen the mode for it.
 The roster is UTF-8 CSV, a byte-order mark allowed, whose header has an
-`orcid` column ([`DB/SCRIPTS.md`](DB/SCRIPTS.md) lists the others). An empty
+`orcid` column ([`DB/SCRIPTS.md`](DB/SCRIPTS.md) lists the others, among
+them `employment_tracking_policy`, the tracking policy of the row's
+Membership, the person's time at the organisation the row names:
+[`DB/CANON_POLICY.md`](DB/CANON_POLICY.md), *The tracking policy*). An empty
 roster, one without that column or not in UTF-8 stops the import before it
 connects, and an unreadable line stops it, by line number, with nothing
-written. The output names people by ORCID iD and rows by number, never by
-name or address; `--dry-run` shows what would be written, names and addresses
-included, and `--no-orcid-lookup` makes no ORCID request.
+written; so does an unknown `employment_tracking_policy` on any row, by row
+number, with exit status 1. The output names people by ORCID iD and rows by
+number, never by name or address; `--dry-run` shows what would be written,
+names and addresses included, and `--no-orcid-lookup` makes no ORCID
+request.
 
 ### The demonstration
 
@@ -983,11 +1035,13 @@ docker compose up --wait
 ```
 
 The schema stays as the upgrade left it, with its record. The previous
-release's schema upgrade logs `schema: the database also has 1 schema
-change of a later PubDex release, all backward compatible: <name>` and
-`schema: nothing to do`, and its read service and ingestion work on that
-schema. A PubDex release without a schema upgrade of its own, such as
-0.1.0, has no `schema-upgrade` service in its `compose.yaml`.
+release's schema upgrade logs `schema: the database also has <number>
+schema changes of a later PubDex release, all backward compatible:
+<names>`, with the number and names of the schema changes the upgrade
+applied (`1 schema change` for one), and `schema: nothing to do`, and its
+read service and ingestion work on that schema. A PubDex release without a
+schema upgrade of its own, such as 0.1.0, has no `schema-upgrade` service in
+its `compose.yaml`.
 
 **6. A rollback by restore**, after an upgrade that applied a schema change
 that is not backward compatible. The previous release refuses that
@@ -1018,7 +1072,7 @@ counts what it counted at the backup.
 [`run_upgrade_acceptance.sh`](run_upgrade_acceptance.sh), stage 11 of
 `./run_ci_suite.sh`, runs this section's commands as an operator types
 them, in Compose projects of its own, on test releases of the checkout and
-on the published preceding PubDex release; [`DB/TESTING_STRATEGY.md`](DB/TESTING_STRATEGY.md),
+on the published preceding PubDex release and floor; [`DB/TESTING_STRATEGY.md`](DB/TESTING_STRATEGY.md),
 *Upgrades between PubDex releases on Compose*, numbers its steps. One row
 per block of commands, in order; [`DB/tests/test_deployment_guide.py`](DB/tests/test_deployment_guide.py),
 in stage 1, checks that each `docker` command of a block is one the steps
@@ -1027,10 +1081,10 @@ which may add options of the run's own; the last column names them.
 
 | Block | Ran by | Differences and limits |
 |---|---|---|
-| `pg_dump -U postgres -Fc people_db` | stage 11, steps 1 and 6 | before the upgrade from test release A (step 1), with the verification query run first and its counts kept; step 6 ran the dump before the upgrade from the published preceding release, 0.1.0, without that query |
-| `pubdex:<version>@sha256` | stage 11, steps 1, 3 and 6 | `.env` was written whole, naming the project, both images by local tag for test releases and by digest for 0.1.0, and a port of the run's own; `up` also got `--wait-timeout`. To test release B1, with a backward-compatible schema change (step 1), to B2, with one that is not (step 3), and from 0.1.0 to A (step 6): each schema upgrade applied exactly the new schema changes and recorded them, and the read service served the publication |
+| `pg_dump -U postgres -Fc people_db` | stage 11, steps 1 and 6 | before the upgrade from test release A (step 1), with the verification query run first and its counts kept; step 6 ran the dump before the upgrades from the published preceding release, 0.2.0, and from the floor, 0.1.0, without that query |
+| `pubdex:<version>@sha256` | stage 11, steps 1, 3 and 6 | `.env` was written whole, naming the project, both images by local tag for test releases and by digest for 0.2.0 and 0.1.0, and a port of the run's own; `up` also got `--wait-timeout`. To test release B1, with a backward-compatible schema change (step 1), to B2, with one that is not (step 3), and from 0.2.0 and from 0.1.0 to A (step 6): each schema upgrade applied exactly the new schema changes and recorded them, and the read service served the publication |
 | `docker compose logs schema-upgrade` | stage 11, steps 1 to 6 | with `--no-color`, after every start; `ps --all` ran after the refusal of step 4 only, with `--format` |
-| `pubdex:<previous version>@sha256` | stage 11, steps 2 and 6 | from B1 back to A (step 2), after which A's ingestion wrote on B1's schema with A's transform version, and from A back to 0.1.0 (step 6), whose read service served on A's schema; `.env` and `--wait-timeout` as above |
+| `pubdex:<previous version>@sha256` | stage 11, steps 2 and 6 | from B1 back to A (step 2), after which A's ingestion wrote on B1's schema with A's transform version, and from A back to 0.2.0 and to 0.1.0 (step 6), whose read services served on A's schema; `.env` and `--wait-timeout` as above |
 | `docker compose down --volumes` | stage 11, steps 4 and 5 | A's files and images were already in place from the image rollback that A refused in step 4, so `down --volumes` ran after them, with A's `compose.yaml`; `--wait-timeout` as above. The verification query counted what it counted before the backup |
 
 ## Checking a deployment

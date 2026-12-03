@@ -28,6 +28,7 @@ from psycopg.types.json import Jsonb
 from people_pubs.config import PEOPLE_DB_DSN
 from people_pubs.dedupe_policy import choose_canonical_publication, publication_candidate_from
 from people_pubs.db.connection import db_conn
+from people_pubs.db.people import person_is_internal_sql
 from people_pubs.db.publications import (
     merge_publication_provenance,
     merge_publication_source_provenance,
@@ -112,9 +113,11 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
     if not dry_run:
         cur.execute("SELECT pii.move_publication_author_emails(%s, %s)", (keep_pub_id, drop_pub_id))
 
-        # authorships: insert then delete
+        # authorships: insert then delete. The flag is recomputed from the
+        # linked person's person_kind rather than copied, so a stale TRUE on
+        # an external co-author does not survive the merge.
         cur.execute(
-            """
+            f"""
             INSERT INTO biblio.authorships (
                 pub_id, person_id, author_position, display_name_at_pub,
                 paper_affiliation, paper_orcid, is_corresponding,
@@ -123,15 +126,15 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
                 raw_crossref_author_json, created_at, updated_at
             )
             SELECT
-                %s, person_id, author_position, display_name_at_pub,
-                paper_affiliation,
-                NULLIF(trim(paper_orcid), '')::text,
-                is_corresponding,
-                is_internal_at_ingest, order_tag, equal_contrib_tag,
-                author_name, author_orcid, affiliations,
-                raw_crossref_author_json, created_at, now()
-            FROM biblio.authorships
-            WHERE pub_id = %s
+                %s, a.person_id, a.author_position, a.display_name_at_pub,
+                a.paper_affiliation,
+                NULLIF(trim(a.paper_orcid), '')::text,
+                a.is_corresponding,
+                {person_is_internal_sql("a.person_id")}, a.order_tag, a.equal_contrib_tag,
+                a.author_name, a.author_orcid, a.affiliations,
+                a.raw_crossref_author_json, a.created_at, now()
+            FROM biblio.authorships a
+            WHERE a.pub_id = %s
             ON CONFLICT (pub_id, author_position) DO NOTHING
             """,
             (keep_pub_id, drop_pub_id),

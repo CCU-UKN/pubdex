@@ -61,6 +61,7 @@ from people_pubs.config import (
     SEMANTIC_SCHOLAR_API_KEY,
 )
 from people_pubs.db.connection import db_conn
+from people_pubs.sync import backfill_attempts as attempts
 from people_pubs.sync.crossref_backfill import run_crossref_backfill
 from people_pubs.sync.datacite_backfill import run_datacite_backfill
 from people_pubs.sync.semantic_scholar_backfill import run_semantic_backfill
@@ -87,6 +88,11 @@ def count_source_tokens(source_of_truth: Optional[str]) -> int:
 # non-preprint journal/conference output), and the bookkeeping below does not
 # depend on which keys are listed.
 ATTRIBUTION_PAYLOAD_KEYS = ("crossref",)
+
+# This job's rows in activity.backfill_attempts, the table every backfill
+# shares; its own evidence (missing_before, missing_after, became_attributed)
+# travels in details.
+ATTRIBUTION_BACKFILL = "attribution"
 
 
 def select_unattributed_missing_payload_pub_ids(
@@ -123,7 +129,7 @@ def select_unattributed_missing_payload_pub_ids(
     sql = f"""
     SELECT p.pub_id
     FROM biblio.publications p
-    LEFT JOIN activity.attribution_backfill_attempts a ON a.pub_id = p.pub_id
+    {attempts.join_sql()}
     WHERE p.institution_attributed IS NOT TRUE
       AND p.is_preprint IS NOT TRUE
       AND EXISTS (
@@ -145,7 +151,7 @@ def select_unattributed_missing_payload_pub_ids(
       p.year DESC NULLS LAST,
       p.pub_id ASC
     """
-    params: dict = {"cooldown_days": cooldown_days}
+    params: dict = {"backfill": ATTRIBUTION_BACKFILL, "cooldown_days": cooldown_days}
     if max_n and max_n > 0:
         sql += "\nLIMIT %(max_n)s"
         params["max_n"] = max_n
@@ -234,27 +240,25 @@ def record_attribution_attempts(
         counts[outcome] += 1
         if attributed_after:
             counts["became_attributed"] += 1
-        rows.append((pub_id, outcome, missing_before, missing_after, attributed_after))
+        rows.append(
+            attempts.record_params(
+                ATTRIBUTION_BACKFILL,
+                pub_id,
+                outcome,
+                {
+                    "missing_before": list(missing_before),
+                    "missing_after": list(missing_after),
+                    "became_attributed": bool(attributed_after),
+                },
+            )
+        )
 
     if not rows:
         return counts
 
-    sql = """
-    INSERT INTO activity.attribution_backfill_attempts AS t
-      (pub_id, attempt_count, first_attempt_at, last_attempt_at,
-       last_outcome, missing_before, missing_after, became_attributed)
-    VALUES (%s, 1, now(), now(), %s, %s, %s, %s)
-    ON CONFLICT (pub_id) DO UPDATE SET
-      attempt_count     = t.attempt_count + 1,
-      last_attempt_at   = now(),
-      last_outcome      = EXCLUDED.last_outcome,
-      missing_before    = EXCLUDED.missing_before,
-      missing_after     = EXCLUDED.missing_after,
-      became_attributed = EXCLUDED.became_attributed
-    """
     with db_conn(dsn) as conn:
         with conn.cursor() as cur:
-            cur.executemany(sql, rows)
+            cur.executemany(attempts.RECORD_SQL, rows)
         conn.commit()
     return counts
 
@@ -517,8 +521,8 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         help=(
             "Process publications that carry an internal author but no institutional attribution "
             "signal and are still missing a Crossref payload. Records each "
-            "attempt in activity.attribution_backfill_attempts so exhausted rows stop "
-            "blocking the queue."
+            "attempt in activity.backfill_attempts (backfill 'attribution') so exhausted "
+            "rows stop blocking the queue."
         ),
     )
     p.add_argument(

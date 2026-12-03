@@ -8,7 +8,7 @@ working directory:
 | Command | What it runs | Needs |
 |---|---|---|
 | [`./run_checks.sh`](../run_checks.sh) | The **default offline check suite**: compilation of `people_pubs` and its tests, the Markdown link and path check, the release-note check of `VERSION`'s section in `CHANGELOG.md` against the tree and the preceding PubDex release in the release record ([`check_release_notes.py`](check_release_notes.py)), the version guard ([`check_version_guard.py`](check_version_guard.py)), which refuses a tree that carries the version of a published PubDex release but ships other files than that release's commit, the offline unit and source-fixture tests, and — when a commit range or the staged index is supplied — the transform-version guard. It is the pre-commit hook and the everyday command. Its tests run in a cleared environment (see *Isolation and cleanup*), so they stay offline and complete whatever the caller exports. | `.venv` with `requirements-dev.txt`, in a Git checkout; no database, no Docker, no network |
-| [`./run_ci_suite.sh`](../run_ci_suite.sh) | The **complete verification suite**, the command public CI runs: the eleven stages below, in order, stopping at the first failure with that stage's exit status. `--base <sha> [--head <sha>]` adds the transform-version guard over that commit range and the check of the files its commits add or change; an empty or all-zero base (the first push of a branch) gives the guard no range, as in `run_checks.sh`, and makes the secrets check read every commit reachable from the head. | the same `.venv`, a Git checkout (with the complete history for a range, and with the commit of the PubDex release `VERSION` names once that release is published), the pinned helm, kubectl and kind that [`../setup_cluster_tools.sh`](../setup_cluster_tools.sh) installs, the pinned SBOM tool that `../release.sh setup` pulls, Linux on x86_64 for stages 9-11, and a Docker Engine 28.0.1 or later, except 28.2.0 to 28.3.2, with the buildx plugin and the Compose plugin 2.24.0 or later on the same machine — see *Running the suite elsewhere* |
+| [`./run_ci_suite.sh`](../run_ci_suite.sh) | The **complete verification suite**, the command public CI runs: the eleven stages below, in order, stopping at the first failure with that stage's exit status. `--base <sha> [--head <sha>]` adds the transform-version guard over that commit range and the check of the files its commits add or change; an empty or all-zero base (the first push of a branch) gives the guard no range, as in `run_checks.sh`, and makes the secrets check read every commit reachable from the head. | the same `.venv`, the PostgreSQL client `psql` on PATH for stage 5, a Git checkout (with the complete history for a range, and with the commit of the PubDex release `VERSION` names once that release is published), the pinned helm, kubectl and kind that [`../setup_cluster_tools.sh`](../setup_cluster_tools.sh) installs, the pinned SBOM tool that `../release.sh setup` pulls, Linux on x86_64 for stages 9-11, and a Docker Engine 28.0.1 or later, except 28.2.0 to 28.3.2, with the buildx plugin and the Compose plugin 2.24.0 or later on the same machine — see *Running the suite elsewhere* |
 
 The stages of `./run_ci_suite.sh`:
 
@@ -16,9 +16,9 @@ The stages of `./run_ci_suite.sh`:
 |---|---|---|
 | 1 | `./run_checks.sh`, with the range when one is given | everything the offline suite above proves |
 | 2 | [`check_secrets_and_local_config.py`](../check_secrets_and_local_config.py), with the range when one is given | no committed secret or local configuration of a kind its rules recognise in the publishable tree and, given a range, in the files its commits add or change — a pattern check with documented limits, not proof that no secret exists; see *Committed secrets and local configuration* below |
-| 3 | [`DB/run_migration_smoke.sh`](run_migration_smoke.sh) | the baseline bootstraps from an empty PostgreSQL database, the schema upgrade applies and records every schema change once, a second schema upgrade changes nothing, and the runtime patch re-applies cleanly — see *The schema upgrade's tests* |
+| 3 | [`DB/run_migration_smoke.sh`](run_migration_smoke.sh) | the baseline bootstraps from an empty PostgreSQL database, the runtime patch re-applies cleanly to it, the schema upgrade then applies and records every schema change once, and a second schema upgrade changes nothing — see *The schema upgrade's tests* |
 | 4 | [`DB/run_task_1a_demo.sh`](run_task_1a_demo.sh) | the clean-clone acceptance path end to end — bootstrap and schema upgrade, synthetic roster, bundled ORCID and Crossref payloads, queries and a verified export — with no metadata-provider request |
-| 5 | [`DB/run_disposable_integration.sh`](run_disposable_integration.sh) | the complete integration suite on its own disposable PostgreSQL, after the schema upgrade, then the publication-view and role tests again after the runtime patch has been re-applied to that database; an explicit synthetic backup through the actual development restore helper, checking values, the schema record, ownership, schema support and role boundaries |
+| 5 | [`DB/run_disposable_integration.sh`](run_disposable_integration.sh) | the complete integration suite on its own disposable PostgreSQL, after the runtime patch has been re-applied to its baseline and the schema upgrade has run; two explicit synthetic backups, one with only the baseline and one with the record, through the actual development restore helper, checking values, the schema record, ownership, the type and date policies, the canonical view, schema support and role boundaries, then the publication-view, date, policy and role tests again |
 | 6 | [`run_stack_acceptance.sh`](../run_stack_acceptance.sh) | the Compose deployment end to end: the application image built from the checkout, `compose.yaml` started from an empty volume in a project of its own, its schema upgrade and the record it leaves, the synthetic demonstration ingested inside it as `app_writer` and read back over HTTP as `app_readonly`, readiness across a database restart, persistence across recreation, and no password in any output — see *The Compose deployment's acceptance test* |
 | 7 | [`run_operator_acceptance.sh`](../run_operator_acceptance.sh) | the operator's workflow on that deployment, as [`../DEPLOYMENT.md`](../DEPLOYMENT.md) gives it: the stack configured by an `.env` file — project name, image, secrets directory, port, log level — on the ordinary network of `compose.yaml`, a private roster imported on standard input, an ingestion of the bundled payloads, the refresh, the read service and the export, both documented ways of changing the roles' passwords, a dump restored into a new stack whose schema upgrade then finds nothing to do, and the documented role model, each checked by the records and connections it leaves — see *The operator's workflow test* |
 | 8 | [`run_chart_checks.sh`](../run_chart_checks.sh) | the Helm chart in `charts/pubdex/`, offline with the pinned helm: it lints under `--strict` for the oldest and newest supported Kubernetes release, renders for each values file of the checks and each example, and passes the assertions on the manifests and the refusal of invalid values — see *The Helm chart's offline checks* |
@@ -222,7 +222,7 @@ Each stage is also a command of its own. From `DB/`:
 |---|---|
 | `./run_tests.sh [pytest arguments]` | The offline unit and fixture tests alone, in the same cleared environment. |
 | `../.venv/bin/python ../check_secrets_and_local_config.py [PATH ...]` | The secrets and local-configuration check, over the publishable tree or the files given; with `--base <rev> [--head <rev>]` also over the files the commits of that range add or change; `--list-rules` explains every rule. |
-| `./run_migration_smoke.sh` | The baseline from an empty database, the schema upgrade twice, and re-application of the runtime patch, in a disposable container. |
+| `./run_migration_smoke.sh` | The baseline from an empty database, re-application of the runtime patch, and the schema upgrade twice, in a disposable container. |
 | `./run_task_1a_demo.sh` | The clean-clone acceptance path end to end against a disposable database. |
 | `./run_disposable_integration.sh [pytest arguments]` | The integration suite on a disposable PostgreSQL; arguments such as `-k attribution` narrow the main run. See *Running the integration suite in a disposable container* below. |
 | `PEOPLE_PUBS_INTEGRATION_DSN=... ./run_integration_tests.sh` | The integration tests against a disposable database you started yourself. |
@@ -639,15 +639,157 @@ each has the tests listed above:
 - Attribution catch-up unit tests distinguish retryable per-publication
   provider errors from completed no-payload lookups and pin the rule that
   error outcomes bypass the normal attempt cooldown.
+- The backfills' attempt memory, `activity.backfill_attempts`, is pinned
+  offline by `tests/test_backfill_attempts.py` (the shared SQL, its
+  parameters and outcomes, recording in a savepoint that never fails the
+  backfill), `tests/test_crossref_backfill_selection.py` and
+  `tests/test_provider_backfill_attempts.py` (per backfill: never-tried
+  first, resting within the cooldown, errors never resting, explicit pub ids
+  never resting, one outcome recorded per processed row, nothing under
+  `--dry-run`, the command-line flag; Semantic Scholar commits per row,
+  OpenAlex counts its errors), and `tests/test_attribution_backfill.py` (the
+  attribution backfill's rows and details). Against PostgreSQL,
+  `tests/integration/test_crossref_backfill_attempts_integration.py` runs a
+  Crossref queue over several runs (unmatched rows rest, an error is retried,
+  a new row goes first, a dry run records nothing) and the attribution
+  backfill's records and selector; the migration smoke checks that schema
+  change `0002` copies an attempt of the old attribution table and leaves
+  that table as it was.
+- The Crossref backfill's identity rules are pinned by
+  `tests/test_crossref_title_match.py` (the title search runs only with
+  `--title-fallback`; acceptance on title similarity alone, the year only
+  ranking; invented titles one word apart score above the threshold) and
+  `tests/test_crossref_backfill_attempts.py` (a DOI alias's redirect is
+  followed against a mock transport, the row keeps its DOI or merges with
+  the row holding the primary DOI, the row gains the primary record's
+  payload; a run with a failed row exits 1); `tests/test_job_exit.py` pins
+  the exit status a failed item gives.
+- The title-matched repair is pinned by `tests/test_repair_title_matched.py`
+  (verdict bands, the report as default, also with `--apply` alone,
+  `--only-pub-id` never widening the repair, a rehearsal that runs the
+  repair's statements and rolls them back, the same statements committed
+  with `--apply`, the audit's columns and order) and
+  `tests/integration/test_repair_title_matched_integration.py`: a
+  publication damaged by the backfill's own title fallback is listed,
+  reported and rehearsed without change, repaired and then no longer
+  listed; a publication whose only `source_of_truth` token is `crossref`
+  fails the rehearsal with nothing changed; a payload found through a DOI
+  alias is listed.
 - Internal-versus-external author classification is pinned by
   `tests/integration/test_internal_author_classification_integration.py`:
-  `biblio.authorships.is_internal_at_ingest` follows the linked person's
-  `app.people.person_kind`, an external co-author stays linked and keeps its
-  source position while staying out of `internal_authors`, reruns are stable,
-  and a `force_person` overlay follows the overridden person's classification
-  in both directions. The migration smoke additionally seeds rows whose flag
+  `biblio.authorships.is_internal_at_ingest` follows the `app.people.person_kind`
+  of the person the row ends up linked to, an external co-author stays linked
+  and keeps its source position while staying out of `internal_authors`,
+  reruns are stable, and a `force_person` overlay follows the overridden
+  person's classification in both directions, also after `merge_people` has
+  moved the override to the kept person. A rerun that matches nobody keeps the
+  stored person and its classification; the Crossref DOI merge clears a stored
+  wrong TRUE and classifies each moved row by its resulting person;
+  `merge_publication_duplicates` recomputes every moved row's flag, and, run
+  as an operator runs it, stops with exit status 1 and changes nothing when
+  the kept publication already lists a moved row's person, while its dry run
+  completes; `merge_people` and relinking set the flag from the person
+  linked. The repair
+  command `people_pubs.sync.repair_internal_flags`, run as an operator runs
+  it, reports disagreeing rows by cause without names and changes nothing,
+  fixes them and refreshes the snapshots with `--apply`, and then finds
+  nothing. `tests/test_internal_author_flag.py` pins the same writers offline
+  with a fake connection — the value each one binds and the set-based SQL of
+  the merges, the upsert's conflict update and the repair — and the repair
+  command's report, its single transaction, its rollback on a database error
+  and its options. The migration smoke additionally seeds rows whose flag
   disagrees with `person_kind` and proves that re-applying the runtime patch
   repairs them.
+- The canon type policy, `app.canon_type_policy` (schema change `0003`), is
+  pinned by `tests/integration/test_canon_type_policy_integration.py`: the
+  resolved type (Crossref, then ORCID, then OpenAlex, trimmed and
+  lower-cased; a blank Crossref type leaves it unstated); each of the 13
+  default types from each of the three sources leaves the memberships view
+  and `biblio.publications_clean`; `deny` admits an unstated type and
+  `allow` refuses it; an `allow` list admits only its types; the
+  per-provider filters still apply first; `publication_type_admitted`
+  applies the policy alone, with its own answers for untrimmed listed types
+  and an unstated type under `allow`; curators' exclusions and inclusions
+  act on what the policy admits and an inclusion does not bring back a
+  refused type; a deleted row empties `biblio.publications_canon` and the
+  table's column defaults put the default back; the table refuses a second
+  row and an unknown mode; both application roles read the policy and only
+  `app_writer` sets it; the memberships view keeps its 17 columns; a plain
+  UPDATE changes the policy and a separate refresh changes the snapshot; and
+  the SQL blocks of `CANON_POLICY.md` run, including the updates, which set
+  `updated_at`, and the default type list.
+- The tracking policy of a Membership, a person's time at an
+  organisation, `app.employments.tracking_policy` (schema change `0004`),
+  is pinned by
+  `tests/integration/test_add_people_tracking_policy_integration.py`: a
+  dated Membership is stored through the roster import and through the
+  ORCID profile refresh; the roster's policy is stored, and a row that
+  states none gives a new Membership `when_mentioned` and keeps a stored
+  one's policy, dated or not, as the profile refresh does; a rerun of the
+  same roster changes nothing and one that states another policy changes
+  it both ways; several Memberships of one person keep their own policies;
+  an unknown policy on any row refuses the whole roster and writes nothing,
+  neither a new person nor a changed policy, and run as an operator runs
+  it, with the roster on standard input, the import exits 1 with its
+  message and the corrected roster then imports in full; a dry run writes
+  no Membership;
+  the option `--employment-tracking-policy`, run as `CANON_POLICY.md` shows
+  it, sets the policy, and that document's query lists the `always`
+  Memberships; the table refuses an unknown policy, NULL and a second dated
+  Membership with the same person, organisation and start date; and an
+  insert that does not name the column, as the preceding release writes,
+  gets `when_mentioned`. Without the unique index, in a transaction it
+  rolls back, it also runs the query of the 0.3.0 release notes that lists
+  colliding employments, and shows that building the index then fails with
+  the message the notes quote. `tests/test_add_people_tracking_policy.py` pins
+  offline the spellings a roster may use, a blank as no policy, the
+  refusal of a value and its message, which quotes nothing, the check of
+  the whole roster before a connection, which reports every row with an
+  unknown policy and leaves other invalid rows to the per-row skip, the
+  refusal's exit message for a roster file and one on standard input, the
+  option, and what the employment upsert binds in each of its statements. The migration smoke
+  additionally checks the column, its check and both indexes after the
+  schema upgrade, and that a Membership seeded on the baseline gets
+  `when_mentioned`.
+- The date readers of schema change `0005` are pinned by
+  `tests/integration/test_publication_dates_integration.py`: which
+  `[year]`, `[year, month]` and `[year, month, day]` entries are real dates
+  (a year of 1 to 9999 in one to four ASCII digits, a month of 1 to 12, a
+  day of its month) and what an ok entry states; that nothing else, a sign,
+  a decimal, other scripts' digits or a value beyond integer range among
+  them, raises an error, also as a literal the planner folds; the Crossref
+  and YYYY-MM-DD readers' intervals and statuses; the Publication date of
+  `biblio.publications_with_pub_date` for every source order, a month and
+  a day of different sources, the clamp to the month's end, a malformed
+  date passed over, and no date without a year of 1 to 9999; the Online
+  and the Print date, each read from its one Crossref field; every date the
+  payloads state; and the view's 15 columns and types.
+- The tracking path of the canonical list, schema change `0006`, is pinned
+  by `tests/integration/test_canon_tracking_integration.py`: with no
+  Membership tracked `always` the tracking view is empty and the canonical
+  list is the curators' and the attribution rules'; an `always` Membership
+  admits a publication inside it, both dates included, and not one before
+  or after; a Membership without an end or a start date, a year-only date
+  in a boundary year and a publication without a year are review cases;
+  dates on both sides of a boundary are a review case under `legacy`, and
+  under `online_first` every verdict of the online rule is reached, each
+  with its `canon_reason` or `canon_review_reasons`; a curator's
+  exclusion wins, an inclusion and attribution are reported as the stronger
+  reasons, the type policy and the preprint filter still apply, an
+  authorship of a duplicate counts, and only internal authors of `always`
+  Memberships count; the date policy's seed, checks, trigger and missing
+  row; the canonical view's first 14 columns and its snapshot's 15; the
+  roles; a policy UPDATE followed by a separate snapshot refresh; and the
+  queries of `CANON_POLICY.md`. One case runs
+  `queries/set_canon_date_policy.sql` through psql: success and its single
+  line, both missing variables, a placeholder note refused without a change,
+  and a missing policy row. The runner requires psql on the host's PATH.
+- `merge_people` and the Memberships both people have are pinned by
+  `tests/integration/test_merge_people_memberships_integration.py`: run as
+  an operator runs it, a merge of two people with a Membership of the same
+  organisation and start date stops on `ux_employments_person_org_start`
+  with exit status 1 and changes neither person, their Memberships nor the
+  authorship it would have moved first, while its preview completes.
 - Primary-email selection is pinned as domain-neutral in both implementations:
   `tests/test_primary_email_policy.py` for the Python helper and
   `tests/integration/test_primary_email_policy_integration.py` for the SQL
@@ -656,11 +798,11 @@ each has the tests listed above:
   stable input order wins, with no organisation, domain or top-level domain
   receiving special treatment and no silent fallback to lexical order.
 - Golden fixtures live under `tests/fixtures/golden/` and are intentionally tiny, synthetic examples for manual CSV, Crossref, ORCID, OpenAlex, DataCite, DBLP and Semantic Scholar payload shapes, plus a safe demo roster and the export and source-coverage golden files.
-- Offline fixture-backed ingestion tests (`tests/test_orcid_fixture_ingest.py`, `tests/test_crossref_fixture_ingest.py`) lock down ORCID work-summary/contributor extraction and Crossref DOI/date/preprint/author parsing so plain CI never depends on live API availability; `tests/test_roster_and_export.py` does the same for `add_people` roster validation, its roster input from a file or from standard input (`--csv -`: UTF-8 with a byte-order mark and CRLF line ends read like a file, the delimiter, an empty roster, one without an `orcid` column or header, Latin-1 and UTF-16 input refused before any database connection, an unreadable line stopping the run with its number and nothing committed, a terminal refused, a missing, unreadable or directory path, the conflict with `--orcid`, and messages that number rejected rows and never quote a name or address), and the deterministic publication CSV export.
-- `./run_migration_smoke.sh` (needs Docker and `.venv`) proves the baseline bootstraps from an empty database without a record of schema changes, that the schema upgrade then applies and records every schema change of `schema/` and a second schema upgrade changes nothing (*The schema upgrade's tests*), and that `init/010_ingestion_runtime_schema.sql` re-applies cleanly and leaves the record as it was, with the login roles' `USAGE` — never `CREATE` — on the schema holding the extensions in place after each step. A last re-application runs after the `maintenance` role has been removed from the run's own cluster, as for a database restored into a cluster without it: the patch, which grants that role `USAGE` only where it exists, has to succeed there and must not create the role. It uses a uniquely named, labelled container and volume, published on a loopback port Docker picks for the schema upgrade, and removes only those two and its private temporary directory, so it can run next to other instances and in parallel. It is stage 3 of `../run_ci_suite.sh`; run it on its own whenever `schema/` or `people_pubs/schema.py` changes.
+- Offline fixture-backed ingestion tests (`tests/test_orcid_fixture_ingest.py`, `tests/test_crossref_fixture_ingest.py`) lock down ORCID work-summary/contributor extraction and Crossref DOI/date/preprint/author parsing so plain CI never depends on live API availability; `tests/test_roster_and_export.py` does the same for `add_people` roster validation, its roster input from a file or from standard input (`--csv -`: UTF-8 with a byte-order mark and CRLF line ends read like a file, the delimiter, an empty roster, one without an `orcid` column or header, Latin-1 and UTF-16 input refused before any database connection, an unreadable line stopping the run with its number before any database connection, a terminal refused, a missing, unreadable or directory path, the conflict with `--orcid`, and messages that number rejected rows and never quote a name or address), and the deterministic publication CSV export.
+- `./run_migration_smoke.sh` (needs Docker and `.venv`) proves the baseline bootstraps from an empty database without a record of schema changes; that `init/010_ingestion_runtime_schema.sql` then re-applies cleanly, repairs authorship flags that disagree with their person and creates no record, with the login roles' `USAGE` — never `CREATE` — on the schema holding the extensions in place; that it re-applies once more after the `maintenance` role has been removed from the run's own cluster, as for a database restored into a cluster without it, and does not create the role; that the schema upgrade then applies and records every schema change of `schema/` and a second schema upgrade changes nothing (*The schema upgrade's tests*); that schema change `0002` copies an attempt of `activity.attribution_backfill_attempts`, seeded on the baseline, into `activity.backfill_attempts` and leaves the old table as it was; that `0003` seeds the type policy and replaces the memberships view with one that applies it; and that `0004` adds the tracking policy of `app.employments`, with its default and check, the unique index of person, organisation and start date and the index of the `always` Memberships, and gives a Membership seeded on the baseline `when_mentioned`; and that `0005` and `0006` replace the date view, seed the date policy `legacy` and append `canon_reason` and `canon_review_reasons` to the canonical view while its serving snapshot keeps its 15 columns. The patch is re-applied before the schema upgrade, never after: re-applied to an upgraded database, it would put back the baseline's definitions of the views a schema change redefines. It uses a uniquely named, labelled container and volume, published on a loopback port Docker picks for the schema upgrade, and removes only those two and its private temporary directory, so it can run next to other instances and in parallel. It is stage 3 of `../run_ci_suite.sh`; run it on its own whenever `schema/` or `people_pubs/schema.py` changes.
 - `./run_task_1a_demo.sh` (needs Docker) runs the clean-clone acceptance path end to end against its own disposable database: bootstrap, synthetic roster, the bundled ORCID payload, Crossref enrichment of the same work, a stored-record query, a canonical-list query and an export whose contents it verifies. It contacts no metadata provider, never uses Docker Compose, and removes only the container and volume it created. `tests/test_fixture_demo.py` pins the offline half (the fixture sources open no socket; the payloads still parse into the expected publication, provenance and authorship shapes) and `tests/integration/test_fixture_demo_integration.py` the database half. It is stage 4 of `../run_ci_suite.sh`.
 - `tests/test_migration_smoke_script.py` runs that script offline against a stub `docker` and pins its resource handling: unique names, cleanup registered before creation, no pre-delete, removal of exactly what it created after success, a failed start, a bounded bootstrap timeout, a container exit or an interrupt, and an abort on a name collision. For the migration smoke and the acceptance demonstration alike — the demonstration runs from a scratch checkout whose interpreter records every Python step instead of connecting anywhere — it also proves that a second interrupt arriving while the container is being removed does not cut the cleanup short; that a cleanup which fails — a removal Docker refuses, one that reports success but leaves the resource, a daemon that no longer answers, or (for the demonstration) a temporary directory that cannot be removed — is reported with the commands that find the leftovers and fails an otherwise successful run, while a failed start or a signal keeps its own exit status; and that the superuser password is random per run, independent of the run id, handed to Docker by name so that no `docker` argument holds it, absent from the output, and replaced by `<password>` in a container log tail that contained it. From the recorded steps of a whole demonstration run it also proves: no step takes `--dsn`, no Python, `docker` or `env` command line holds the password, and each step's environment holds exactly the isolated settings — the database bound through `PEOPLE_DB_DSN` and `PG*`, and `PEOPLE_PUBS_SKIP_DOTENV=1` — with nothing inherited from a polluted caller. For both it proves that a container which finished initialising without running `init/` — an empty mount, as when the Docker daemon cannot see the checkout — stops the run at once with that diagnosis, and that `DISPOSABLE_PG_IMAGE` sets the image while each script's own variable takes precedence and the run reports the image it used.
-- `tests/test_disposable_integration_script.py` does the same for `./run_disposable_integration.sh`, against a stub `docker` and a stub test command: unique owned resources, no pre-delete, a loopback-only port Docker picks, `init/` mounted read-only, the password kept off every command line — Docker's, the test command's and any `env` launcher's — and masked in the test output, in the container diagnostics and in the error output of a failed re-application, a test environment cleared of inherited variables and exported shell functions in which every DSN and `PG*` setting names the disposable database, `PEOPLE_PUBS_SKIP_DOTENV=1` is set and no `PYTEST_ADDOPTS` survives, the suite, the runtime-patch re-application and the rerun of the view and role tests in that order, the tests' own exit status preserved, a skipped or empty run treated as a failure, a bounded readiness wait, an immediate stop on an exited container, a failed init script or an init directory the daemon could not see, the image variables, a refused non-loopback port, an abort on a name collision, and removal of exactly what it created — including its private temporary directory — after success, failure, SIGINT, SIGTERM, SIGHUP, an external timeout or a second interrupt during the cleanup. A cleanup that fails in any of the ways above, or a temporary directory that cannot be removed, is reported and fails an otherwise successful run, while a test failure or a signal keeps its own exit status.
+- `tests/test_disposable_integration_script.py` does the same for `./run_disposable_integration.sh`, against a stub `docker` and a stub test command: unique owned resources, no pre-delete, a loopback-only port Docker picks, `init/` mounted read-only, the password kept off every command line — Docker's, the test command's and any `env` launcher's — and masked in the test output, in the container diagnostics and in the error output of a failed re-application, a test environment cleared of inherited variables and exported shell functions in which every DSN and `PG*` setting names the disposable database, `PEOPLE_PUBS_SKIP_DOTENV=1` is set and no `PYTEST_ADDOPTS` survives, the runtime-patch re-application, the schema upgrade, the suite and, after the restore check, the rerun of the view, type-policy and role tests in that order, a failed re-application stopping the run before the schema upgrade, the tests' own exit status preserved, a skipped or empty run treated as a failure, a bounded readiness wait, an immediate stop on an exited container, a failed init script or an init directory the daemon could not see, the image variables, a refused non-loopback port, an abort on a name collision, and removal of exactly what it created — including its private temporary directory — after success, failure, SIGINT, SIGTERM, SIGHUP, an external timeout or a second interrupt during the cleanup. A cleanup that fails in any of the ways above, or a temporary directory that cannot be removed, is reported and fails an otherwise successful run, while a test failure or a signal keeps its own exit status.
 - `tests/test_network_guard.py` proves the guard offline: a connection to an external address, a host-name lookup of a provider (also through a direct `connect()`, which would otherwise resolve the name first), a request through the package's own DataCite client, a loopback connection, a datagram, a connection through the lower-level `_socket` class and psycopg connections to loopback, remote or default-socket servers are all refused at once; Unix-domain sockets keep working; the integration policy admits its one database and nothing else; a child Python process is refused too, and a refusal it swallows is still recorded; and a test that swallows a refusal fails. In child processes it also proves, against synthetic loopback listeners that count what reaches them, that psycopg connections through `psycopg.connect`, `Connection.connect` and `AsyncConnection.connect` are refused before the server is contacted under the offline policy, and reach the allowed server — and only that one — under a database policy; that a child loads psycopg only when it imports it and starts normally without it; that a database refusal a grandchild swallows fails the enclosing test run; that a test run started by a test, which holds a second copy of the guard, imports psycopg wrapped by both copies; and that a guard which cannot be set up, or a psycopg it cannot wrap, stops the child or fails its import and is recorded. `tests/integration/test_network_guard_integration.py` proves on the disposable database that psycopg, `people_pubs.db.connection`, a plain socket and a child process — over a socket and through psycopg, synchronous and asynchronous — reach it, while another port, another host or a provider is refused.
 - `tests/test_expected_skips.py` pins each rule of the skip policy on the tests it names and the condition it states, with unrelated tests, other tests of the same module and false conditions (not root, `timeout(1)` present, a database configured) as counterparts, and that every test it names exists. Through whole test runs that load `tests/conftest.py` as a plugin it proves that expected skips keep a run green; that a module skipped while it is collected — by `pytest.skip(..., allow_module_level=True)`, `pytest.importorskip` or `unittest.SkipTest` — fails a run whose other test passes, which plain pytest would let pass; that unrelated tests and false conditions cannot use an exception; that an integration skip with a database configured, or outside `tests/integration/`, and an expected failure fail the run; and that pytest's own failure statuses stay as they are.
 - `tests/test_ci_suite_script.py` runs `../run_ci_suite.sh` offline, with every stage replaced by a recording stub: the eleven stages in order from any working directory, the first failure stopping the run with its own status, `--base`/`--head` reaching the offline stage and the secrets check unchanged and no other stage (the all-zero and empty first-push bases included), the environment report with the Engine and Compose versions, usage errors, the diagnostics for a missing interpreter, missing requirements, a missing pinned helm (with `./setup_cluster_tools.sh` as the command), a missing SBOM tool (with `./release.sh setup` as the command), missing Git or Docker, an unreachable daemon, a Docker Engine older than 28.0.1 (25.0.5, Debian 13's 26.1.5, 27.5.1 and 28.0.0 among them), one of 28.2.0 to 28.3.2 or of no recognisable version — with no stage run — while 28.0.1, 28.0.4, 28.3.3 and 29.9.2 are accepted, and a Compose plugin that is missing, older than 2.24.0 — 2.20.1, which rejects the `start_interval` of `compose.yaml`, 2.20.2 and 2.23.3, which leave it out of the containers, and a 2.24.0 pre-release included — or of no recognisable version, while 2.24.0, a `v` prefix, a distribution's build suffix, a later pre-release and Compose 5 are accepted, and what a terminal interrupt, an external timeout or a signal to the suite alone does. The message for a missing `.venv` — of this suite, `run_checks.sh`, `DB/run_task_1a_demo.sh` and `DB/run_disposable_integration.sh` — and for an existing one that lacks packages gives `./setup_venv.sh` and no other command; `setup_venv.sh` itself, run with recording interpreters, creates `.venv` without pip, fetches the files of the pip, build and development locks with `fetch_verified.py` into a temporary directory, installs pip with `install_pip.py` and the development lock with `install_locked.py` from that directory, runs `pip check` and removes the directory, passing `--python`, `--psycopg` and `--network-isolation` on, and refuses an existing `.venv` and unknown choices; and every setup in `README.md`, `QUICKSTART.md`, `DB/README.md`, this page, both workflows and those scripts gives `setup_venv.sh`, and none creates a `.venv`, runs pip to install anything or calls the fetch or install scripts itself. It also pins the public CI workflow as a thin adapter that only calls `setup_venv.sh`, `setup_cluster_tools.sh`, `release.sh setup` and the suite, never helm, kubectl, a stage or another step of `release.sh` itself, with its actions pinned by commit and its runner image, Python version fixed; it runs the shell steps of the GitHub and the Forgejo workflow under Bash, with their expressions evaluated against synthetic event contexts of each forge for a push, the first push of a branch and a pull request, proving that they call `./setup_venv.sh` with the workflow's interpreter, then `./setup_cluster_tools.sh` and `./release.sh setup`, and hand the suite the range each forge's pull request needs — the target branch's tip on GitHub, which tests a merge commit, and the merge base on Forgejo, which tests the head commit, also when the target branch has moved on; it pins that neither workflow takes a credential or has a step that could publish — the job's commands are those four lines and no other, its only actions the checkout and, on GitHub, the interpreter, the only values it takes from the forge the event's two commits, no secret, token, login, upload or write permission is named, the checkout does not keep the forge's token, and GitHub's permissions are `contents: read` alone; it pins the Forgejo workflow to the documented host label, to actions from Forgejo's mirror by absolute URL and commit, and to the same checkout commit, setup and time limit as the GitHub workflow, the limit this page states; and it runs the script lines of the GitLab CI example in *Running the suite elsewhere* under Bash, as a shell executor would, with the variables GitLab sets for a push, the first push of a branch and a merge-request pipeline, proving that they call `./setup_venv.sh --python python3.11`, then `./setup_cluster_tools.sh` and `./release.sh setup`, and hand the suite the expected range.
@@ -701,9 +843,10 @@ each has the tests listed above:
   and the runtime patch grant, a role cannot name `citext` — the
   application's calls of the `pii` email functions fail with `type "citext"
   does not exist` — and its `citext` comparisons fall back silently to
-  case-sensitive text. The disposable runner repeats the module after
-  re-applying the runtime patch, which re-creates views and re-issues
-  grants.
+  case-sensitive text. The disposable runner applies the runtime patch, which
+  re-creates views and re-issues grants, a second time before the schema
+  upgrade, and repeats the module on the database the restore helper
+  restored.
 - The read service, `people_pubs.api`, is covered offline and on the
   disposable database. `tests/test_api_app.py` serves the application in
   process through httpx's ASGI transport, without a socket, from a stand-in
@@ -1123,7 +1266,8 @@ operators.
 
 `./run_disposable_integration.sh` (stage 5 of `../run_ci_suite.sh`) runs the
 complete integration suite against a PostgreSQL it starts for that run alone,
-and needs no existing database:
+and needs no existing database. It requires the PostgreSQL client `psql` on
+the host's PATH to run the date-policy query file:
 
 1. It starts a uniquely named container and data volume, both labelled
    `pubdex.integration.run=<run id>`, with `init/` mounted read-only and the
@@ -1137,11 +1281,17 @@ and needs no existing database:
    checkout); either way it prints the container's log tail, with the
    password masked. It then prints the image digest and server version it
    ran against.
-3. It applies the schema upgrade, `python -m people_pubs.schema upgrade`, in
-   the environment of step 4, its output masked; a failed schema upgrade ends
+3. It re-applies `init/010_ingestion_runtime_schema.sql` to that database,
+   as an older database restored with it has it twice. It does so before
+   the schema upgrade, never after: re-applied to an upgraded database, the
+   file puts back its own definitions of the views a schema change
+   redefines, such as the type policy's `biblio.publication_dedup_memberships`
+   (`0003`), while the record still lists the change.
+4. It applies the schema upgrade, `python -m people_pubs.schema upgrade`, in
+   the environment of step 5, its output masked; a failed schema upgrade ends
    the run with its status before any test runs, so the tests always run on
    the baseline plus every schema change, as on a deployment.
-4. It runs `./run_integration_tests.sh` in an environment from which every
+5. It runs `./run_integration_tests.sh` in an environment from which every
    exported variable and function has been removed and in which
    `PEOPLE_PUBS_INTEGRATION_DSN`, `PEOPLE_DB_TEST_DSN`, `PEOPLE_DB_DSN` and the
    libpq settings (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
@@ -1151,21 +1301,21 @@ and needs no existing database:
    elsewhere. The shell exports these values itself before it `exec`s the
    command, so none of them is ever on a command line. Extra arguments go to
    pytest; `PYTEST_ADDOPTS` from the caller does not.
-5. It re-applies `init/010_ingestion_runtime_schema.sql` to that database and
-   reruns `tests/integration/test_publication_views_integration.py` and
-   `tests/integration/test_application_roles_integration.py`, so the read
-   views and the grants of the database roles are also proven on a
-   database the runtime patch, which re-creates views and re-issues grants,
-   has been applied to twice.
-6. It runs `tests/restore_helper_check.py` in that isolated environment: an
-   explicit synthetic dump, container, database and backup directory are passed
-   to the actual development `restore_db.sh`, with globals, curation and
-   Compose startup disabled. It checks the exact schema record, restored
-   title/year, ownership and schema support as both application roles, then
-   reruns the view and role tests to verify read/write boundaries. This covers
-   the helper's `--no-owner` restore retaining ACLs; the canonical Compose
-   restore in stages 7 and 11 retains owners as well and skips the baseline
-   patch. No private configuration or backup is read.
+6. It runs `tests/restore_helper_check.py` in that isolated environment:
+   explicit synthetic dumps, the container, database and backup directory are
+   passed to the actual development `restore_db.sh`, with globals, curation
+   and Compose startup disabled. A dump of a database holding only the
+   baseline gets the runtime patch and then the schema upgrade, which applies
+   and records every schema change; a dump of the suite's own database, which
+   has the record, gets no runtime patch, and its schema upgrade finds nothing
+   to do. After each restore it checks the schema record, the restored
+   title and year, ownership, the type policy of `0003`, the date view, date
+   policy and canonical view of `0005` and `0006`, and schema support as
+   both application roles; it then reruns the publication-view, date,
+   type-policy, tracking and role tests on the restored database. This covers the helper's
+   `--no-owner` restore retaining ACLs; the canonical Compose restore in
+   stages 7 and 11 retains owners as well and skips the baseline patch. No
+   private configuration or backup is read.
 
 Every test has to run: a skipped test, or a run in which no test ran at all,
 fails even when pytest itself passed, so a broken database binding cannot pass
@@ -1205,7 +1355,8 @@ the database.
   each file of `/opt/pubdex/init` in the published 0.1.0 application image
   and fails when `DB/init/` differs in any file, an added or a removed one
   included; it also checks that every file of `DB/schema/` follows the rules
-  and that the changes of 0.2.0 only add, by the compatibility heuristic.
+  and that the changes of 0.2.0 and 0.3.0 only add, by the compatibility
+  heuristic, those of 0.3.0 after those of 0.2.0.
   `tests/test_schema_runner.py` covers the rest without a server: how a file
   is read and when it is refused, how statements are split, the heuristic,
   how a database is placed and every refusal, the order of the changes, the
@@ -1216,8 +1367,9 @@ the database.
   `PEOPLE_DB_PASSWORD_FILE` names, the record against `DB/schema/` and the
   release in `VERSION`, the application roles' privileges on every table and
   sequence of `app`, `biblio` and `activity` and on the record, then a second
-  schema upgrade and `status` that leave the record unchanged, and two
-  re-applications of the runtime patch that leave it unchanged too.
+  schema upgrade and `status` that leave the record unchanged; the two
+  re-applications of the runtime patch come before the first schema
+  upgrade and create no record.
 - **Stage 5**, `tests/integration/test_schema_runner_integration.py`, on
   databases of its own on the disposable server: a baseline with every
   change and a second run; a change that fails halfway, which leaves nothing
@@ -1229,8 +1381,9 @@ the database.
   refused; and the refusals of a database without the PubDex schema, with
   part of the baseline, with an edited change or with a later release's
   change that is not backward compatible. The role tests check the record's
-  privileges on the suite's own upgraded database, again after the runtime
-  patch has been re-applied.
+  privileges on the suite's own upgraded database, whose baseline had the
+  runtime patch applied twice, and again on the database the restore helper
+  restored.
 
 The deployments run the same command. The Compose deployment runs it as
 its one-shot service `schema-upgrade`, which stages 6 and 7 check; the
@@ -1462,7 +1615,12 @@ fails:
    name as its internal author; and the documented export, `docker compose
    run --rm -T ingest python -m people_pubs.sync.export_publications >
    publications.csv`, has to write exactly the header and that row, UTF-8,
-   to standard output, its log line to standard error.
+   to standard output, its log line to standard error. Then `docker compose
+   exec -T postgres psql` reads the default type policy, `deny` with its 13
+   types, and the default date policy, `legacy`. A plain type-policy UPDATE
+   and `queries/set_canon_date_policy.sql` set and reset both policies, with
+   a separate `attribution_rules recompute --refresh-only` after every
+   change; the date setter has to print exactly its single success line.
 6. **A password change in place.** The three files are overwritten with new
    random passwords — `chmod u+w`, the password written, `chmod 444` — and
    have to keep their inodes and mode. Then the documented commands:
@@ -1752,8 +1910,10 @@ Evaluation mode, release `pubdex` in namespace `pubdex`:
    log in with their passwords over SCRAM, and `helm test` passes;
 9. rolls back to revision 1, with the same checks; the record of schema
    changes is unchanged, revision 2's schema upgrade Job is gone with its
-   revision, and the preceding release's images serve the publication on
-   this checkout's schema. It finds the rollback as revision 3 in the
+   revision, revision 1's own schema upgrade Job, where the preceding
+   release's chart has one, as 0.2.0's has, runs again and finds nothing to
+   do, and the preceding release's images serve the publication on this
+   checkout's schema. It finds the rollback as revision 3 in the
    release's history, and revision 1's values, both published images by
    digest among them, in what `helm get values --all` prints. Then it
    upgrades to this checkout's chart and the images under test again, with
@@ -2234,11 +2394,11 @@ alike, and run one of the block's commands; and that every `docker`
 command of the block is one those steps run, word for word and in order,
 the run's own options allowed between the words.
 
-On the machine of its local record the stage took about 130 seconds with
-Docker's build cache warm and the published images present: the three test
-releases about 35 seconds, each switch between images 8 to 13 seconds.
-While the floor is the preceding release, as for PubDex 0.2.0, whose floor
-and preceding release are both 0.1.0, step 6 runs once. Not covered: an
+For PubDex 0.3.0 step 6 runs twice, from the preceding release, 0.2.0,
+and from the floor, 0.1.0; while the floor is the preceding release, as
+for 0.2.0, it runs once. With Docker's build cache warm and the published
+images present, the stage took about 130 seconds for 0.2.0 on the machine
+of its local record, and 165 to 230 seconds for 0.3.0. Not covered: an
 upgrade from a PubDex release between the floor and the preceding one, a
 rollback to a PubDex release other than the one upgraded from, which is not
 supported, and a rollback by restore after an upgrade from a published

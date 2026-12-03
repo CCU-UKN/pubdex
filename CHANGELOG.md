@@ -9,6 +9,382 @@ repository, and prototype functionality included here is not claimed as funded
 work; the entries below describe the funded results built on top of it.
 Background: [Origins and funding](README.md).
 
+## PubDex 0.3.0 — unpublished
+
+### Schema changes
+
+- `0002`, backward compatible: creates `activity.backfill_attempts`, the
+  attempt memory every backfill shares (one row per backfill and
+  publication: attempts, first and last attempt, last outcome, details),
+  and copies the rows of `activity.attribution_backfill_attempts` into it as
+  backfill `attribution`, with that table's three own columns in `details`.
+  It only adds: the old table stays as it is, PubDex 0.2.0 and 0.1.0 keep
+  writing it, and 0.3.0 neither reads nor writes it.
+- `0003`, backward compatible: creates `app.canon_type_policy`, the
+  institution's type policy, one row: `deny` admits every publication to
+  the canonical list except those whose type is listed, and admits one
+  whose type no source states; `allow` admits only the listed types. Its
+  default is `deny` with 13 types: `dataset`, `data-set`, `posted-content`,
+  `preprint`, `peer-review`, `reference-entry`, `other`, `paratext`,
+  `editorial`, `erratum`, `data paper`, `software`, `working-paper`. A
+  publication's type is the first one Crossref, ORCID and OpenAlex state, in
+  that order, trimmed and lower-cased; when that first type is blank, the
+  publication has none (`biblio.publication_resolved_type`).
+  `biblio.publication_dedup_memberships` applies the policy after its
+  per-provider type filters, which stay, and keeps its columns; without the
+  row the canonical list is empty. The schema change also creates
+  `biblio.publication_type_admitted`, which applies the policy to one
+  publication. [`DB/CANON_POLICY.md`](DB/CANON_POLICY.md) describes the
+  policy.
+- `0004`, backward compatible: adds `app.employments.tracking_policy`, the
+  tracking policy of a Membership (one row of `app.employments`, a person's
+  time at an organisation), `NOT NULL` with the default `when_mentioned`
+  and a check that admits `always` and `when_mentioned`, and an index of
+  the `always` Memberships. Every existing Membership gets
+  `when_mentioned`. It also adds the unique index
+  `ux_employments_person_org_start` of `(person_id, org_name, start_date)`,
+  which the employment upsert of the roster import and the ORCID profile
+  refresh names: without it, PubDex 0.1.0 and 0.2.0 failed every write of
+  an employment with a start date, and stored only employments without
+  one. The index cannot be built while two employments share person,
+  organisation and start date (*Upgrade and rollback*).
+- `0005`, backward compatible: creates the date readers of `biblio` and
+  replaces `biblio.publications_with_pub_date` with a view that reads them;
+  it keeps its 15 columns and their types. A publication's Publication date
+  (`biblio.publication_pub_date`) is its stored year with the month and the
+  day of the first source that states them: Crossref `issued`, `published`
+  and `published-print`, then ORCID, then OpenAlex; its precision
+  (`biblio.publication_date_precision`) is `day`, `month` or `year`. Its
+  Online date (`biblio.publication_online_date`) is Crossref
+  `published-online` and its Print date (`biblio.publication_print_date`)
+  Crossref `published-print`, each an interval at the precision stated,
+  with a status. A source's date counts only when it is a real date, with a
+  year of 1 to 9999, a month of 1 to 12 and a day of that month; no stored
+  value makes a reader fail.
+- `0006`, backward compatible: creates `app.canon_date_policy`, the
+  institution's date policy, one row, `legacy` by default, and
+  `biblio.publication_tracking_matches`, and replaces
+  `biblio.publications_canon` with a view that also admits a publication
+  that a Membership tracked `always` admits: one its person wrote within
+  the Membership, both dates included, by the Publication date. Where the
+  dates fall on both sides of the Membership's start or end, `legacy` leaves
+  the publication undecided, a review case, and `online_first` lets the
+  Online or the Print date decide, whichever demonstrably came first. The
+  canonical view keeps its 14 columns and appends `canon_reason` and
+  `canon_review_reasons`; `biblio.publications_canon_web` keeps its 15.
+  While no Membership is tracked `always`, the canonical list stays as it
+  is. [`DB/CANON_POLICY.md`](DB/CANON_POLICY.md) gives the rule.
+
+### Ingestion changes
+
+The transform version is 1.14.0 (PubDex 0.2.0: 1.5.4). A re-ingestion
+writes rows stamped `people_pubs/1.14.0`, sets the internal flag of every
+authorship it writes from the row's person, records the attempts of the
+backfills, and stores a roster's employments with a start date. It
+changes no row it does not write: the repair commands of *Upgrade and
+rollback* fix stored ones.
+
+**Tracking policy of a Membership.** The roster column
+`employment_tracking_policy`, and the option `--employment-tracking-policy`
+of `python -m people_pubs.sync.add_people`, set the tracking policy of the
+row's Membership: `always` or `when_mentioned`, which a roster may also
+write `when mentioned` or `when-mentioned`, in any case. A blank, or a
+roster without the column, states no policy: a new Membership gets
+`when_mentioned` and a stored one keeps its policy, and so does every
+employment the ORCID profile refresh writes. The import reads and checks
+the whole roster before it connects to the database: any other value, on
+any row, refuses the whole roster. Each such row is logged by number and
+column, without its value, nothing is written, and the import exits with
+status 1 and `add_people: refusing to import — <errors> validation
+error(s) in <rows> row(s). Nothing was written; fix the rows listed above
+and rerun.` Every other invalid row is skipped and counted as
+`skipped_invalid`, as in 0.2.0. A Membership tracked `always` admits to
+the canonical list the publications its person wrote within it (*Schema
+changes*, `0006`). It needs both a start and an end date to admit any: a
+Membership tracked `always` without one of them admits nothing, and makes
+each publication its person wrote a review case,
+`membership_window_missing`. [`DB/CANON_POLICY.md`](DB/CANON_POLICY.md)
+describes the policy.
+
+**Employments with a start date.** The roster import and the ORCID profile
+refresh store an employment with a start date, and update it when its
+person, organisation and start date come again. In PubDex 0.1.0 and 0.2.0
+each such write failed: a roster row with an `employment_org_name` and an
+`employment_start_date` wrote nothing and was counted under `errors`, and
+the profile refresh of a person with a matched employment that has a start
+date failed at every run. The scheduled profile refresh retries such a
+person until it succeeds; a roster has to be imported again.
+
+**Canon type and date policies.** Read both policies with SQL. Set the type
+policy with `UPDATE app.canon_type_policy` and the date policy through
+`DB/queries/set_canon_date_policy.sql`, with psql variables `mode` and
+`note`. The date setter changes exactly one row or nothing, refuses a blank
+or placeholder note for `online_first`, and prints one success line. The
+query file is in neither image: a deployment from published images takes it
+from the release's source, a clone at its tag or its source archive
+([`DEPLOYMENT.md`](DEPLOYMENT.md), *Ingestion*). Follow each change with
+`python -m people_pubs.sync.attribution_rules recompute --refresh-only` and
+a backup ([`DB/CANON_POLICY.md`](DB/CANON_POLICY.md)).
+
+**Merging people.** `python -m people_pubs.sync.merge_people` moves the
+dropped person's Memberships to the kept person as they are. With the
+unique index of schema change `0004`, a merge of two people who both have
+a Membership with the same organisation and start date therefore stops:
+with `--execute` it exits with status 1 and the error `duplicate key value
+violates unique constraint "ux_employments_person_org_start"`, and changes
+nothing. A run without `--execute` writes nothing and does not detect it.
+In 0.2.0 such a merge gave the kept person both Memberships.
+
+**Internal authors.** An authorship's internal flag,
+`biblio.authorships.is_internal_at_ingest`, is TRUE exactly when the row
+is linked to a person whom the roster marks internal
+(`app.people.person_kind` `internal`), and FALSE for a row linked to any
+other person or to no person. `internal_authors`, which
+`biblio.publications_clean` builds and the read service serves, names the
+linked authors whose flag is TRUE. Every writer of an authorship sets the
+flag from the person the row ends up linked to:
+
+- The authorship upsert of every importer, where it updates the stored row
+  at an author's position and keeps that row's person, sets the flag from
+  that stored person, not from the person the payload matched.
+- The Crossref backfill's DOI merge sets the flag of every row it moves or
+  combines from the row's resulting person; it neither copies the merged
+  publication's flag nor keeps a stored TRUE.
+- `merge_publication_duplicates` sets the flag of every moved row from its
+  person. A row moves with its person, so when the kept publication already
+  lists that person at another position, the merge stops on the unique
+  index of `(pub_id, person_id)` and changes nothing, as in 0.2.0.
+- `merge_people` sets the flag of every moved row from the kept person.
+
+In PubDex 0.1.0 and 0.2.0 these merges copied or combined stored flags,
+`merge_people` kept the dropped person's flag, and the upsert's position
+update kept the stored person with the flag of the person the payload
+matched, so a database can hold rows whose flag disagrees with their person.
+A row also disagrees when its person's `person_kind` changes after the row
+was written. A re-ingestion sets the flag of every row it writes from its
+person; the new command `python -m people_pubs.sync.repair_internal_flags`
+reports such rows and, with `--apply`, fixes all of them at once.
+
+**Backfills.** Every backfill looks a publication up by its DOI first.
+What it does when that lookup finds nothing, or the publication has no
+DOI, differs:
+
+- The Crossref backfill searches Crossref by title only with the new option
+  `--title-fallback`. Without it, a publication without a DOI is no
+  candidate, and one whose DOI Crossref does not hold gets nothing. A title
+  match is accepted on title similarity alone, at least 0.70; the year only
+  ranks candidates and never lowers that threshold. Each adoption by title
+  is logged as a warning. In PubDex 0.1.0 and 0.2.0 the title search ran
+  whenever the DOI lookup found nothing, and could adopt another paper's
+  title, year, venue and Crossref payload.
+- The Semantic Scholar, DataCite and OpenAlex backfills search their
+  provider by title whenever the DOI lookup finds nothing, and the DBLP
+  backfill does so for a publication without a DOI, and with
+  `--title-fallback` also when the lookup finds nothing, as in 0.2.0. Each
+  takes the best candidate whose title similarity, plus 0.10 for the same
+  year or 0.03 for the year before or after, reaches 0.70, and uses it as
+  it uses a DOI match: it stores the candidate's payload and writes its
+  fields as [`DB/SCRIPTS.md`](DB/SCRIPTS.md), *Field precedence of the
+  enrichment backfills*, describes, and with `--merge-mode doi` it merges
+  the publication with another that holds the candidate's DOI. No command
+  lists or repairs what such a match wrote.
+- The new command `python -m people_pubs.sync.repair_title_matched_backfill`
+  lists the publications whose Crossref payload carries a DOI other than
+  their own, which a title match or a DOI alias leaves, and scores each
+  adopted title against the publication's title from ORCID, else from
+  OpenAlex. On request it repairs those scoring below `--threshold`, 0.90
+  by default: it removes their Crossref payload and the token `crossref` of
+  `source_of_truth`, and restores their title from that source. Their DOI,
+  their authorships and the year and venue the match wrote stay. It cannot
+  find a publication that had no DOI and took the DOI of its title match,
+  nor one that a title match merged with the publication holding the
+  match's DOI, and it reads no other provider's payload (*Upgrade and
+  rollback*, *After the upgrade*).
+- The Crossref backfill follows Crossref's redirect for a DOI that is an
+  alias of another and keeps the publication's own DOI; with
+  `--merge-mode doi`, a publication that holds the primary DOI merges with
+  it. In 0.1.0 and 0.2.0 such a publication failed every run. Its Crossref
+  payload carries the primary DOI, so `repair_title_matched_backfill` lists
+  it too.
+- A Crossref backfill run in which a publication failed exits with status
+  1, so the scheduled runner records it as failed and keeps it due.
+- The Crossref, Semantic Scholar, DataCite, OpenAlex and attribution
+  backfills record one attempt per processed publication in
+  `activity.backfill_attempts`. Run over their own queue, they serve
+  publications never tried first, then the longest untried, and skip those
+  tried within `--attempt-cooldown-days` (default 30; 0 turns it off); a
+  publication whose last attempt failed is always retried. A run over
+  explicit publications keeps their order and skips none of them: a
+  backfill's run with `--only-pub-id`, and a `backfill_all` run with one of
+  its selectors, `--only-pub-id`, `--only-low-source-canon` or
+  `--only-unattributed-missing-payload`. `backfill_all` without a selector
+  runs each backfill over its own queue, with the default cooldown. A dry
+  run records nothing. In 0.1.0 and 0.2.0 a publication a provider could
+  not match kept its place at the front of the queue, so the same batch was
+  served on every run.
+- The scheduled jobs `crossref_backfill_query` and `semantic_backfill_query`
+  of `DB/refresh_jobs.json`, which the development setup runs, pass
+  `--attempt-cooldown-days 30`. Of its jobs, `crossref_backfill_query`
+  runs no title search; `semantic_backfill_query` and `dblp_backfill_query`
+  search by title as above, with `--merge-mode doi`, and so does the
+  DataCite backfill that `low_source_canon_backfill_query` runs.
+- The Semantic Scholar backfill commits each publication on its own, and
+  the OpenAlex backfill counts its failed publications.
+
+### Upgrade and rollback
+
+An upgrade to 0.3.0 is supported from 0.2.0, the preceding PubDex release,
+and from 0.1.0, the floor, with the steps of an upgrade to 0.2.0: the schema
+upgrade, `python -m people_pubs.schema upgrade`, runs before the read
+service and ingestion start. It applies schema changes `0002` to `0006`,
+and from 0.1.0 also `0001`. All are backward compatible, so the way back is
+an image rollback (*Rollback*, below). No chart value, Compose setting,
+environment variable or secret file is removed or renamed, and no default
+changes in a way that needs an edit of an existing values file or `.env`.
+
+**What the upgrade changes.** The canonical list changes at the upgrade,
+through the type policy alone. Under its default, publications whose
+resolved type is in its list but which the per-provider filters admitted
+leave it: data sets, software, working papers, preprints and records typed
+`other` that only ORCID types, reference entries and posted content that
+only OpenAlex types, and types written with other case or spaces. Where
+such a record was the one of its duplicates that the list showed, or the
+only attributed one, another duplicate or none takes its place. The export,
+which reads `biblio.publications_canon`, gives the new list at once. The
+schema upgrade does not refresh the serving snapshots: the read service
+serves the earlier list until they are refreshed (*After the upgrade*).
+
+Schema change `0004` gives every Membership the tracking policy
+`when_mentioned`, and `0006` sets the date policy `legacy`; while no
+Membership is tracked `always`, neither changes the canonical list, and
+none is until a roster import sets it (*Ingestion changes*). Once one is,
+the canonical list gains its person's publications within the Membership:
+the export at once, the read service at the next refresh of the serving
+snapshots. The SQL of *Canon type and date policies*, above, changes the
+type policy, and sets the date policy `online_first` through
+`DB/queries/set_canon_date_policy.sql` with `-v mode=online_first` and a
+note that records the decision; follow each change with the separate
+snapshot refresh ([`DB/CANON_POLICY.md`](DB/CANON_POLICY.md)).
+
+Schema change `0005` changes the Publication dates of
+`biblio.publications_with_pub_date`, which neither the read service nor
+the export reads, where a source states a date that is not a real one: an
+ORCID month or day without its year, a date that does not exist such as
+2023-02-31 or an OpenAlex 2023-02-30, a month of 0 or 13, a day of 0 or 32,
+a part that is not written in digits or has too many of them, or more than
+three parts. Such a date counts as no date and the next source is read, or
+the year alone gives the Publication date, with precision `year`. In 0.2.0
+and 0.1.0 such a date was clamped into the nearest real date or used in
+part. A stored year 0 made the view fail with an error, and so did a part
+too large for an integer and an OpenAlex date that does not exist, where
+the view read them: it read the OpenAlex date only when no source before
+it stated the month, or none stated the day. A stored year outside 1 to
+9999 gives no Publication date.
+
+**Employments that collide.** The unique index of schema change `0004`
+cannot be built while two employments share person, organisation and start
+date. PubDex 0.1.0 and 0.2.0 wrote no employment with a start date, so only
+employments written by other means can collide; the schema upgrade then
+stops with `could not create unique index
+"ux_employments_person_org_start"`, keeps the changes it applied before,
+and applies nothing of `0004`. This query lists the colliding employments;
+delete or correct all but one of each group and run the schema upgrade
+again:
+
+```sql
+SELECT person_id, org_name, start_date, array_agg(employment_id ORDER BY employment_id) AS employment_ids
+FROM app.employments
+WHERE start_date IS NOT NULL
+GROUP BY person_id, org_name, start_date
+HAVING count(*) > 1;
+```
+
+**After the upgrade.** An operator runs these commands, in this order: the
+roster import first, because it can change whom the roster marks internal,
+which the flag repair then follows. Each runs in the application image as
+the ingestion role, `app_writer`: in the Compose deployment as
+`docker compose run --rm ingest python -m …`
+([`DEPLOYMENT.md`](DEPLOYMENT.md), *Ingestion*), on Kubernetes in a one-off
+pod started with `kubectl run` ([`KUBERNETES.md`](KUBERNETES.md),
+*Ingestion*). The schema upgrade runs none of them. In a deployment, the
+suite runs only step 4, in stage 11 after an upgrade; its integration stage
+runs the commands of steps 1 to 3 against a disposable database.
+
+1. The roster is imported again with `--update-existing`, so that the rows
+   with an `employment_start_date` that PubDex 0.1.0 and 0.2.0 failed to
+   write are imported. In the Compose deployment, with the roster on
+   standard input:
+   `docker compose run --rm -T ingest python -m people_pubs.sync.add_people --csv - --update-existing --no-orcid-lookup < roster.csv`;
+   on Kubernetes, the same arguments in the attached pod of
+   [`KUBERNETES.md`](KUBERNETES.md), *Importing a roster*. The step needs
+   no ORCID request, which `--no-orcid-lookup` turns off; without it, the
+   import also asks ORCID for the names of each person whose ORCID names
+   are not all stored. A roster with an unknown tracking policy is refused
+   whole (*Ingestion changes*).
+2. `python -m people_pubs.sync.repair_internal_flags` reports, without
+   names, how many authorship rows disagree with their person and why, and
+   changes nothing; then the same command with `--apply` fixes those rows
+   and refreshes the serving snapshots in one transaction, so that the read
+   service's `internal_authors` follows the roster.
+3. `python -m people_pubs.sync.repair_title_matched_backfill` lists the
+   publications whose Crossref payload carries a DOI other than their own,
+   scores each adopted title against the publication's title from ORCID,
+   else from OpenAlex, and changes nothing; `--apply` without `--repair`
+   does the same. Then the same command with `--repair` rehearses the
+   repair of the publications scoring below 0.90: it runs the repair, logs
+   each of them and rolls it back. Then with `--repair --apply` it removes
+   their Crossref payload and the token `crossref` and restores their
+   title; it does not refresh the serving snapshots. A publication whose
+   `source_of_truth` is `crossref` alone stops the rehearsal and the repair
+   with an error, and nothing is written; `--only-pub-id` leaves it out.
+   Publications without an ORCID or OpenAlex title are listed and never
+   repaired. What the repair cannot find is under *Ingestion changes*,
+   *Backfills*. `--out <file>` writes the list as CSV to a file of the
+   container, which ends with the run in the Compose deployment and on
+   Kubernetes; there, the logged report and rehearsal are the record.
+   After a Crossref backfill run with `--title-fallback`, the same report
+   lists those of its title matches that it can find; each needs checking.
+4. `python -m people_pubs.sync.attribution_rules recompute --refresh-only`
+   refreshes the serving snapshots, so that the read service serves the
+   canonical list of the type policy and the imported roster, with the
+   titles step 3 restored. Until a refresh, by this command, by step 2's
+   `--apply` or by the next scheduled refresh, it serves the list of before
+   the upgrade; the titles step 3 restores appear with the first refresh
+   after it. Then take a backup as in [`DEPLOYMENT.md`](DEPLOYMENT.md),
+   *Backup and restore*, into a new file, such as
+   `people_db-0.3.0.dump`, and keep the one taken before the upgrade:
+   steps 1 to 3 changed stored data.
+
+**Rollback.** The rollback is an image rollback, supported only to the
+PubDex release the upgrade started from: 0.2.0's or 0.1.0's images run on
+the upgraded schema, which keeps every schema change of 0.3.0 and its
+record. The type policy, the date readers, the tracking path, the stored
+tracking policies, the date policy and the unique index of employments
+stay, and so do the repaired flags and publications. The canonical list
+therefore keeps following the type policy and the date rules: 0.2.0's and
+0.1.0's refreshes apply them, with the policies as they were set. Their
+ingestion runs with its own code and defaults again: rows carry its
+transform version, 1.5.4 or 1.5.3; its Crossref backfill searches by title
+whenever the DOI lookup finds nothing; its merges and its authorship upsert
+set the internal flag as before the upgrade. Its attribution backfill
+reads and records its attempts in `activity.attribution_backfill_attempts`
+only, and 0.3.0 reads only `activity.backfill_attempts`, so a publication
+may be tried once again after the rollback and once again after a return
+to 0.3.0. Its writes of an employment keep the employment's tracking
+policy, give a new one `when_mentioned`, and store one with a start date,
+as the unique index lets its upsert do; its roster import sets no
+policy. After a return to 0.3.0, the reports of steps 2 and 3 of *After
+the upgrade* show what the older release wrote.
+
+**The development setup.** In the development setup of `DB/`, 0.3.0's
+`restore_db.sh` applies `init/010_ingestion_runtime_schema.sql` only to a
+dump without a record of schema changes and then runs the schema upgrade.
+A restore of a 0.3.0 backup with 0.2.0's or 0.1.0's `restore_db.sh`, which
+re-apply that file after every restore, puts back the baseline's
+memberships view, date view and canonical view, without the type policy,
+the date readers and the tracking path, while the record lists `0003`,
+`0005` and `0006`; restore it with 0.3.0's.
+
 ## PubDex 0.2.0 — published 2026-11-27
 
 ### Schema changes

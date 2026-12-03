@@ -10,13 +10,28 @@ Typical usage:
 
 What it does:
 - Finds publications that appear not Crossref-enriched (raw_json missing 'crossref')
-  and/or missing doi/year/venue, unless --force is used.
-- Queries Crossref:
-    - by DOI if present
-    - otherwise by title (and optional year window)
+  and/or missing doi/year/venue, unless --force is used. A row without a DOI
+  is a candidate only with --title-fallback.
+- Queries Crossref by the row's DOI. Crossref answers a DOI that is an alias
+  of another with a redirect to the primary record; the backfill follows it
+  and keeps the row's own DOI.
+- Only with --title-fallback, and only when Crossref has no record for the
+  DOI (or the row has none), searches Crossref by title and adopts the best
+  match. A title match is evidence, not identity: the normalized DOI is the
+  only automatic identity key, and adopting a wrong match replaces the row's
+  title, year and venue with another paper's. Each adoption is logged as a
+  warning; python -m people_pubs.sync.repair_title_matched_backfill finds and
+  repairs such rows.
 - Updates biblio.publications in-place (optionally refreshes authorships with --refresh-authorships).
 - If Crossref returns a DOI that already exists under a different pub_id,
   merges (moves) child rows and deletes the loser.
+- Records every attempt in activity.backfill_attempts (backfill 'crossref';
+  not under --dry-run). Queue mode serves never-tried rows first, then the
+  longest-untried, and rests rows tried within --attempt-cooldown-days
+  (errors are always retried), so rows Crossref cannot match do not hold the
+  front of the queue.
+- Exits with status 1 when any processed row failed, so that a scheduled run
+  with failures is recorded as failed.
 
 Assumptions:
 - psycopg v3 is used (as in your project).
@@ -36,6 +51,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from people_pubs.sync.job_exit import exit_if_errors
 from people_pubs.utils.identifiers import normalize_orcid
 
 
@@ -52,6 +68,7 @@ from people_pubs.db.authorships import compute_order_tag, infer_equal_contrib_ta
 from people_pubs.db.people import (
     lookup_internal_person_for_author,
     lookup_orcid_for_person_id,
+    person_is_internal_sql,
     upsert_person_name_alias,
 )
 from people_pubs.db.publications import (
@@ -62,6 +79,7 @@ from people_pubs.db.publications import (
     merge_source_of_truth,
     merge_source_of_truth_replace_family,
 )
+from people_pubs.sync import backfill_attempts as attempts
 from people_pubs.sync.scaffold import BackfillStats, _note_author_added, _parse_pub_id_list, _record_pub_changes, _row_get, _strip_orcid
 
 # Try to reuse project helpers when present.
@@ -283,6 +301,11 @@ def title_similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, na, nb).ratio()
 
 
+#: The least title similarity at which the title fallback accepts a candidate.
+#: The year only ranks candidates; it never lowers this threshold.
+TITLE_ACCEPT_SIMILARITY = 0.70
+
+
 def parse_crossref_year(msg: Dict[str, Any]) -> Optional[int]:
     # Crossref date fields: issued / published-online / published-print / created
     for key in ("issued", "published-online", "published-print", "created"):
@@ -350,7 +373,13 @@ def guess_is_preprint(msg: Dict[str, Any], doi: Optional[str], venue: Optional[s
 # ----------------------------
 
 class CrossrefHTTP:
-    def __init__(self, mailto: Optional[str], timeout: float = 20.0, sleep_s: float = 0.0):
+    def __init__(
+        self,
+        mailto: Optional[str],
+        timeout: float = 20.0,
+        sleep_s: float = 0.0,
+        transport: Optional[httpx.BaseTransport] = None,
+    ):
         self.mailto = mailto
         self.sleep_s = sleep_s
         ua = USER_AGENT
@@ -358,10 +387,16 @@ class CrossrefHTTP:
             # Keep UA stable; Crossref prefers a contact in UA or mailto param.
             ua = f"{ua} (+mailto:{mailto})"
 
+        # Crossref answers a DOI that is an alias of another (one retired in
+        # favour of a primary DOI) with 301 -> /works/<primary>. httpx does
+        # not follow redirects by default, so without follow_redirects every
+        # alias would raise in get_work() and count as a failed row.
         self.client = httpx.Client(
             timeout=timeout,
             headers={"User-Agent": ua, "Accept": "application/json"},
             http2=True,
+            follow_redirects=True,
+            transport=transport,
         )
 
     def close(self) -> None:
@@ -412,13 +447,18 @@ class CrossrefHTTP:
 
         best: Optional[Dict[str, Any]] = None
         best_score = -1.0
+        best_similarity = -1.0
 
         for it in items:
             cand_titles = it.get("title") or []
             cand_title = cand_titles[0] if isinstance(cand_titles, list) and cand_titles else ""
-            score = title_similarity(title, cand_title)
+            similarity = title_similarity(title, cand_title)
+            score = similarity
 
-            # Soft preference for year match.
+            # Year agreement ranks candidates against each other. It must not
+            # enter the acceptance test below, where it would lower the
+            # threshold: a title too dissimilar to accept would be accepted
+            # because the years agree.
             if isinstance(year, int) and year > 0:
                 cy = parse_crossref_year(it) or 0
                 if cy == year:
@@ -428,11 +468,15 @@ class CrossrefHTTP:
 
             if score > best_score:
                 best_score = score
+                best_similarity = similarity
                 best = it
 
-        # Be conservative: require at least “some” similarity.
-        if best_score < 0.70:
-            LOGGER.debug("Title match too weak (%.3f) for %r", best_score, title)
+        # Acceptance is on title similarity alone.
+        if best_similarity < TITLE_ACCEPT_SIMILARITY:
+            LOGGER.debug(
+                "Title match too weak (similarity %.3f, ranked %.3f) for %r",
+                best_similarity, best_score, title,
+            )
             return None
         return best
 
@@ -441,57 +485,125 @@ class CrossrefHTTP:
 # DB: selection + updates
 # ----------------------------
 
-def iter_publications_to_backfill(
-    conn: psycopg.Connection,
-    only_pub_ids: Optional[List[int]],
-    max_n: int,
-    force: bool,
-) -> Iterable[PubRow]:
-    """
-    Heuristic selection:
-      - missing doi/year/venue
-      OR
-      - raw_json is NULL OR does not contain key 'crossref'
-    """
-    sql = """
-    SELECT
-      pub_id,
-      doi,
-      title,
-      year,
-      venue,
-      source_of_truth,
-      raw_json,
-      is_preprint
-    FROM biblio.publications
-    WHERE
-      (%(pub_ids)s::bigint[] IS NULL OR pub_id = ANY(%(pub_ids)s::bigint[]))
-      AND (
+# Which rows the backfill could work on: missing doi/year/venue, or no Crossref
+# payload yet. A row with no DOI qualifies only when the title fallback is on;
+# without it there is nothing to look up, so it would be a certain no-match
+# that still takes one of the --max places.
+_CANDIDATE_SQL = """(
         %(force)s
-        OR
-        doi IS NULL
-        OR year IS NULL
-        OR venue IS NULL
-        OR raw_json IS NULL
-        OR NOT COALESCE(raw_json ? 'crossref', FALSE)
+        OR p.doi IS NULL OR p.year IS NULL OR p.venue IS NULL
+        OR p.raw_json IS NULL
+        OR NOT COALESCE(p.raw_json ? 'crossref', FALSE)
       )
+      AND (%(title_fallback)s OR p.doi IS NOT NULL)"""
+
+# This backfill's rows in activity.backfill_attempts.
+BACKFILL = "crossref"
+
+# A candidate rests while it was tried within the cooldown. An error never
+# rests: a failed lookup says nothing about what Crossref holds, so the next
+# run retries it (people_pubs.sync.backfill_attempts).
+_RESTING_SQL = attempts.resting_sql()
+
+ATTEMPT_OUTCOMES = ("updated", "merged", "no_match", "error")
+
+
+def count_backfill_candidates(
+    conn: psycopg.Connection,
+    force: bool,
+    title_fallback: bool,
+    cooldown_days: int = 0,
+) -> Tuple[int, int]:
+    """How many rows meet the criteria, ignoring --max, and how many of them
+    rest in the attempt cooldown.
+
+    A queue run takes a bounded batch off the front of its queue. The totals
+    show in the log whether that batch covers the queue, so that a backlog
+    that does not shrink is visible instead of looking like a clean run.
     """
-    if only_pub_ids is None:
-        sql += """
-    ORDER BY
-      updated_at ASC,
-      pub_id ASC
-    LIMIT %(max_n)s;
+    sql = f"""
+    SELECT
+      count(*) AS total,
+      count(*) FILTER (WHERE {_RESTING_SQL}) AS resting
+    FROM biblio.publications p
+    {attempts.join_sql()}
+    WHERE {_CANDIDATE_SQL}
     """
     with conn.cursor() as cur:
         cur.execute(
             sql,
             {
-                "pub_ids": only_pub_ids,
-                "max_n": max_n,
+                "backfill": BACKFILL,
                 "force": bool(force),
+                "title_fallback": bool(title_fallback),
+                "cooldown_days": int(cooldown_days),
             },
         )
+        row = cur.fetchone()
+    values = list(row.values()) if isinstance(row, dict) else list(row)
+    return int(values[0] or 0), int(values[1] or 0)
+
+
+def iter_publications_to_backfill(
+    conn: psycopg.Connection,
+    only_pub_ids: Optional[List[int]],
+    max_n: int,
+    force: bool,
+    title_fallback: bool = False,
+    cooldown_days: int = 0,
+) -> Iterable[PubRow]:
+    """
+    Heuristic selection (see _CANDIDATE_SQL):
+      - missing doi/year/venue
+      OR
+      - raw_json is NULL OR does not contain key 'crossref'
+
+    Queue mode (no explicit pub ids) serves never-tried rows first, then the
+    longest-untried, and skips rows resting in the attempt cooldown, so a row
+    Crossref cannot match does not hold its place at the front of the queue.
+    Explicit pub ids are processed as given: no cooldown, no reordering.
+    """
+    params = {
+        "backfill": BACKFILL,
+        "pub_ids": only_pub_ids,
+        "max_n": max_n,
+        "force": bool(force),
+        "title_fallback": bool(title_fallback),
+        "cooldown_days": int(cooldown_days),
+    }
+    select_cols = """
+      p.pub_id,
+      p.doi,
+      p.title,
+      p.year,
+      p.venue,
+      p.source_of_truth,
+      p.raw_json,
+      p.is_preprint
+    """
+    if only_pub_ids is None:
+        sql = f"""
+    SELECT {select_cols}
+    FROM biblio.publications p
+    {attempts.join_sql()}
+    WHERE {_CANDIDATE_SQL}
+      AND NOT {_RESTING_SQL}
+    ORDER BY
+      -- never tried first, then the longest untried; ties by the row's age
+      {attempts.ORDER_SQL},
+      p.updated_at ASC,
+      p.pub_id ASC
+    LIMIT %(max_n)s;
+    """
+    else:
+        sql = f"""
+    SELECT {select_cols}
+    FROM biblio.publications p
+    WHERE p.pub_id = ANY(%(pub_ids)s::bigint[])
+      AND {_CANDIDATE_SQL}
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
         rows = cur.fetchall()
     pub_rows: List[PubRow] = [
         PubRow(
@@ -515,6 +627,18 @@ def iter_publications_to_backfill(
 
     for row in pub_rows:
         yield row
+
+
+def record_backfill_attempt(conn: psycopg.Connection, pub_id: int, outcome: str) -> bool:
+    """Record one Crossref attempt in activity.backfill_attempts; True if written.
+
+    See people_pubs.sync.backfill_attempts.record_attempt: in a savepoint, it
+    never discards the backfill write, and it writes nothing for a row a DOI
+    merge deleted.
+    """
+    if outcome not in ATTEMPT_OUTCOMES:
+        raise ValueError(f"unknown attempt outcome {outcome!r}")
+    return attempts.record_attempt(conn, BACKFILL, pub_id, outcome)
 
 
 def find_pub_by_doi(conn: psycopg.Connection, doi: str) -> Optional[PubRow]:
@@ -751,7 +875,16 @@ def merge_publications(
         # Move authorships:
         # - avoid paper_orcid_format violations by NULLIF('','')
         # - avoid (pub_id, person_id) partial unique violations by dropping person_id if already present
-        move_authorships_sql = """
+        # - is_internal_at_ingest follows the person each row ends up linked
+        #   to (app.people.person_kind). It is never copied from the loser or
+        #   combined with the winner's stored value: a stored TRUE that is
+        #   wrong has to be cleared, and a row whose person is dropped is not
+        #   internal.
+        moved_person_is_internal = person_is_internal_sql("a.person_id")
+        resulting_person_is_internal = person_is_internal_sql(
+            "COALESCE(biblio.authorships.person_id, EXCLUDED.person_id)"
+        )
+        move_authorships_sql = f"""
         INSERT INTO biblio.authorships (
           pub_id,
           person_id,
@@ -785,7 +918,16 @@ def merge_publications(
           a.paper_affiliation,
           NULLIF(a.paper_orcid, '') AS paper_orcid,
           a.is_corresponding,
-          a.is_internal_at_ingest,
+          CASE
+            WHEN a.person_id IS NULL THEN FALSE
+            WHEN EXISTS (
+              SELECT 1
+              FROM biblio.authorships d
+              WHERE d.pub_id = %(winner)s
+                AND d.person_id = a.person_id
+            ) THEN FALSE
+            ELSE {moved_person_is_internal}
+          END AS is_internal_at_ingest,
           a.order_tag,
           a.equal_contrib_tag,
           a.author_name,
@@ -801,7 +943,7 @@ def merge_publications(
           paper_affiliation = COALESCE(biblio.authorships.paper_affiliation, EXCLUDED.paper_affiliation),
           paper_orcid = COALESCE(biblio.authorships.paper_orcid, EXCLUDED.paper_orcid),
           is_corresponding = COALESCE(biblio.authorships.is_corresponding, EXCLUDED.is_corresponding),
-          is_internal_at_ingest = biblio.authorships.is_internal_at_ingest OR EXCLUDED.is_internal_at_ingest,
+          is_internal_at_ingest = {resulting_person_is_internal},
           order_tag = COALESCE(biblio.authorships.order_tag, EXCLUDED.order_tag),
           equal_contrib_tag = COALESCE(biblio.authorships.equal_contrib_tag, EXCLUDED.equal_contrib_tag),
           author_name = COALESCE(biblio.authorships.author_name, EXCLUDED.author_name),
@@ -835,9 +977,11 @@ def backfill_one(
     refresh_authorships: bool,
     include_department: bool,
     stats: BackfillStats,
-) -> None:
+    title_fallback: bool = False,
+) -> str:
     """
-    Backfill a single publication row.
+    Backfill a single publication row and return its attempt outcome:
+    "no_match", "updated" or "merged".
     If Crossref resolves a DOI that already exists on another pub_id, merge duplicates.
     """
     # 1) Resolve Crossref record
@@ -846,14 +990,32 @@ def backfill_one(
     doi_norm = normalize_doi(pub.doi)
     if doi_norm:
         cr_msg = cr.get_work(doi_norm)
+        resolved = normalize_doi((cr_msg or {}).get("DOI"))
+        if resolved and resolved != doi_norm:
+            # The redirect was followed: Crossref treats doi_norm as an alias
+            # of the primary DOI it returned.
+            LOGGER.info(
+                "pub_id=%s: Crossref resolved DOI alias %s -> %s",
+                pub.pub_id, doi_norm, resolved,
+            )
 
-    if cr_msg is None:
+    if cr_msg is None and title_fallback:
+        # Off by default. The normalized DOI is the only automatic identity
+        # key; a title match is evidence, not identity, and string similarity
+        # cannot see a difference that one word carries (two studies whose
+        # titles differ in one name score far above any workable threshold).
         cr_msg = cr.search_best_by_title(pub.title, pub.year)
+        if cr_msg is not None:
+            LOGGER.warning(
+                "pub_id=%s matched by TITLE, not DOI: adopting metadata from %s. "
+                "Verify before trusting it.",
+                pub.pub_id, cr_msg.get("DOI"),
+            )
 
     if cr_msg is None:
         LOGGER.info("No Crossref match for pub_id=%s title=%r", pub.pub_id, pub.title)
         stats.skipped_no_match += 1
-        return
+        return "no_match"
     stats.matched += 1
 
     cr_doi = normalize_doi(cr_msg.get("DOI"))
@@ -940,7 +1102,7 @@ def backfill_one(
                     dry_run=dry_run,
                     stats=stats,
                 )
-            return
+            return "merged"
 
     # 3) No DOI collision merge; update this row in-place.
     # - If doi was NULL and Crossref provides a DOI, set it (may still fail if unique constraint hits later).
@@ -990,6 +1152,7 @@ def backfill_one(
         cr_year,
         cr_venue,
     )
+    return "updated"
 
 
 def run_crossref_backfill(
@@ -1005,15 +1168,24 @@ def run_crossref_backfill(
     refresh_authorships: bool,
     source_token: str,
     include_department: bool,
+    title_fallback: bool = False,
+    attempt_cooldown_days: int = attempts.DEFAULT_COOLDOWN_DAYS,
 ) -> BackfillStats:
     if merge_mode not in {"none", "doi", "doi+title"}:
         raise ValueError("merge_mode must be one of: none, doi, doi+title")
+    if attempt_cooldown_days < 0:
+        raise ValueError("attempt_cooldown_days must be >= 0")
 
     with db_conn(dsn) as conn:
         conn.autocommit = False
 
         if force:
             LOGGER.info("Crossref backfill: force enabled (ignoring missing-data filter).")
+        if title_fallback:
+            LOGGER.warning(
+                "Crossref backfill: title fallback enabled; every title match is logged and "
+                "replaces the row's title, year and venue."
+            )
 
         stats = BackfillStats()
         pubs = list(
@@ -1022,8 +1194,30 @@ def run_crossref_backfill(
                 only_pub_ids=only_pub_ids,
                 max_n=max_n,
                 force=force,
+                title_fallback=title_fallback,
+                cooldown_days=attempt_cooldown_days,
             )
         )
+        if only_pub_ids is None:
+            # How big the queue is and how much of it rests, so that a backlog
+            # that does not shrink shows in the log.
+            total, resting = count_backfill_candidates(
+                conn, force, title_fallback, attempt_cooldown_days
+            )
+            eligible = total - resting
+            LOGGER.info(
+                "crossref_backfill backlog: %s candidate(s), %s resting in the "
+                "%s-day attempt cooldown, %s eligible, %s examined this run.",
+                total, resting, attempt_cooldown_days, eligible, len(pubs),
+            )
+            if eligible > len(pubs):
+                LOGGER.warning(
+                    "crossref_backfill backlog: %s eligible candidate(s) not "
+                    "reached this run. Attempts are recorded, so the next run "
+                    "starts with the never-tried and longest-untried rows.",
+                    eligible - len(pubs),
+                )
+            conn.commit()  # end the selection's read transaction
         if not pubs:
             LOGGER.info("No publications matched the backfill criteria.")
         else:
@@ -1034,7 +1228,7 @@ def run_crossref_backfill(
                 for p in pubs:
                     try:
                         stats.processed += 1
-                        backfill_one(
+                        outcome = backfill_one(
                             conn,
                             cr,
                             p,
@@ -1044,25 +1238,35 @@ def run_crossref_backfill(
                             refresh_authorships=refresh_authorships,
                             include_department=include_department,
                             stats=stats,
+                            title_fallback=title_fallback,
                         )
                         if not dry_run:
+                            if record_backfill_attempt(conn, p.pub_id, outcome):
+                                stats.attempts_recorded += 1
                             conn.commit()
                     except Exception:
                         conn.rollback()
                         stats.errors += 1
                         stats.failed_pub_ids.add(p.pub_id)
                         LOGGER.exception("Failed backfilling pub_id=%s", p.pub_id)
+                        if not dry_run:
+                            # A transaction of its own: the failed one was rolled back.
+                            if record_backfill_attempt(conn, p.pub_id, "error"):
+                                stats.attempts_recorded += 1
+                            conn.commit()
             finally:
                 cr.close()
 
     LOGGER.info(
-        "crossref_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s errors=%s",
+        "crossref_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s errors=%s "
+        "attempts_recorded=%s",
         stats.processed,
         stats.matched,
         stats.updated,
         stats.merged,
         stats.skipped_no_match,
         stats.errors,
+        stats.attempts_recorded,
     )
     LOGGER.info(
         "crossref_backfill changes: doi=%s title=%s year=%s venue=%s source_of_truth=%s raw_json=%s",
@@ -1128,9 +1332,34 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         help="Include Crossref department fields in affiliation strings when present.",
     )
     p.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between Crossref requests.")
+    p.add_argument(
+        "--title-fallback",
+        action="store_true",
+        help=(
+            "When Crossref has no record for the DOI, or the row has no DOI, search by "
+            "title and adopt the best match. Off by default: a title match is evidence, "
+            "not identity, and adopting one replaces this row's title, year and venue "
+            "with another paper's. Every match it makes is logged as a warning; verify them."
+        ),
+    )
+    p.add_argument(
+        "--attempt-cooldown-days",
+        type=int,
+        default=attempts.DEFAULT_COOLDOWN_DAYS,
+        help=(
+            "Queue mode only (ignored with --only-pub-id): skip rows whose last "
+            "Crossref attempt (no match, update or merge) is newer than this many "
+            "days, and serve never-tried rows first. Errors are always retried. "
+            "Attempts are recorded in activity.backfill_attempts (backfill 'crossref'; "
+            "not under --dry-run). 0 disables the cooldown. Default: 30."
+        ),
+    )
     p.add_argument("--dry-run", action="store_true", help="Do not write to DB.")
     p.add_argument("--debug", action="store_true", help="Enable debug logging.")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.attempt_cooldown_days < 0:
+        p.error("--attempt-cooldown-days must be >= 0")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -1143,7 +1372,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
 
     only_pub_ids = _parse_pub_id_list(args.only_pub_id)
-    run_crossref_backfill(
+    stats = run_crossref_backfill(
         dsn=args.dsn,
         mailto=args.mailto,
         max_n=args.max,
@@ -1155,7 +1384,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         refresh_authorships=args.refresh_authorships,
         source_token=args.source_token,
         include_department=args.department,
+        title_fallback=args.title_fallback,
+        attempt_cooldown_days=args.attempt_cooldown_days,
     )
+    exit_if_errors(stats.errors, job="crossref_backfill")
 
 
 if __name__ == "__main__":

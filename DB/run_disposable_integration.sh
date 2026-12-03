@@ -2,15 +2,18 @@
 # The complete integration suite against its own disposable PostgreSQL.
 #
 # Starts a PostgreSQL container with DB/init/ mounted, waits until the schema
-# has bootstrapped, brings the database to the schema of this checkout with
-# the schema upgrade (python -m people_pubs.schema upgrade), as every
-# deployment does, and runs ./run_integration_tests.sh against it. It then
-# re-applies init/010_ingestion_runtime_schema.sql to the same database and
-# reruns the publication-view and role tests, so the read views and the
-# grants of app_writer, app_readonly and maintenance are also proven on a
-# database the runtime patch has been applied to twice. Finally, it restores
-# an explicit synthetic backup through restore_db.sh, checks its record, values,
-# ownership and schema support, and reruns the same permission tests. Every integration test
+# has bootstrapped, re-applies init/010_ingestion_runtime_schema.sql to the
+# same database, as an older database restored with it has it twice, then
+# brings the database to the schema of this checkout with the schema upgrade
+# (python -m people_pubs.schema upgrade), as every deployment does, and runs
+# ./run_integration_tests.sh against it. The baseline is re-applied before
+# the schema upgrade, never after: re-applied to an upgraded database, it puts
+# back its own definitions of the views a schema change redefines, while the
+# record still lists the change. Finally, it restores an explicit synthetic
+# backup through restore_db.sh, which brings a database with a record of
+# schema changes up to date with the schema upgrade, checks its record,
+# values, ownership, schema support and type policy, and reruns the
+# publication-view, type-policy and role tests on it. Every integration test
 # has to run: a skipped test fails the run, so a broken database binding can
 # never pass as an empty green run.
 #
@@ -45,6 +48,8 @@
 #   - The container lifecycle is shared with the other Docker-backed scripts
 #     through lib/disposable_postgres.sh.
 #
+# Needs the PostgreSQL client (psql) on PATH for the date-policy query test.
+#
 #   ./run_disposable_integration.sh                  # the complete suite
 #   ./run_disposable_integration.sh -k attribution   # pytest arguments for the main run
 #   INTEGRATION_PG_IMAGE=postgres:16@sha256:<digest> INTEGRATION_WAIT_SECONDS=180 ./run_disposable_integration.sh
@@ -58,10 +63,13 @@ PYTHON="$ROOT/.venv/bin/python"
 IMAGE="${INTEGRATION_PG_IMAGE:-${DISPOSABLE_PG_IMAGE:-postgres:16}}"
 WAIT_SECONDS="${INTEGRATION_WAIT_SECONDS:-120}"
 LABEL_KEY="pubdex.integration.run"
-# Rerun after the runtime patch has been re-applied: it re-creates views and
-# re-issues grants.
+# Rerun on the restored database: the restore re-creates the views, the type
+# and date policies and the grants from the backup.
 RERUN_TESTS=(
   tests/integration/test_publication_views_integration.py
+  tests/integration/test_publication_dates_integration.py
+  tests/integration/test_canon_type_policy_integration.py
+  tests/integration/test_canon_tracking_integration.py
   tests/integration/test_application_roles_integration.py
 )
 
@@ -84,6 +92,10 @@ if ! docker info >/dev/null 2>&1; then
   echo "       ('docker info' shows the reason)." >&2
   exit 1
 fi
+if ! command -v psql >/dev/null 2>&1; then
+  echo "ERROR: psql was not found on PATH; the date-policy query test needs the PostgreSQL client." >&2
+  exit 1
+fi
 RESOURCE_PREFIX="pubdex-integration-"
 PASSWORD_PREFIX="it"
 # shellcheck source=lib/disposable_postgres.sh
@@ -91,10 +103,10 @@ source "$DB_DIR/lib/disposable_postgres.sh"
 pg_begin_run
 pg_make_workdir
 
-echo "[1/6] Starting disposable PostgreSQL ($IMAGE) with DB/init/ mounted read-only (run $RUN_ID)..."
+echo "[1/5] Starting disposable PostgreSQL ($IMAGE) with DB/init/ mounted read-only (run $RUN_ID)..."
 pg_start loopback
 
-echo "[2/6] Waiting for the schema to bootstrap (${PG_INIT_SCRIPTS[*]}), up to ${WAIT_SECONDS}s..."
+echo "[2/5] Waiting for the schema to bootstrap (${PG_INIT_SCRIPTS[*]}), up to ${WAIT_SECONDS}s..."
 pg_wait_for_bootstrap
 pg_report_server
 pg_loopback_port
@@ -170,27 +182,7 @@ run_tests() {
   return 0
 }
 
-echo "[3/6] Applying the schema upgrade (python -m people_pubs.schema upgrade)..."
-set +e
-(cd "$DB_DIR" && run_isolated "$PYTHON" -m people_pubs.schema upgrade) 2>&1 | mask_password
-status="${PIPESTATUS[0]}"
-set -e
-if [ "$status" -ne 0 ]; then
-  echo "FAIL: the schema upgrade exited with status $status." >&2
-  pg_diagnose
-  exit "$status"
-fi
-
-echo "[4/6] Running the integration suite (run_integration_tests.sh${*:+ $*})..."
-status=0
-run_tests "$WORKDIR/suite.xml" "$@" || status=$?
-if [ "$status" -ne 0 ]; then
-  echo "FAIL: the integration suite exited with status $status." >&2
-  pg_diagnose
-  exit "$status"
-fi
-
-echo "[5/6] Re-applying init/010_ingestion_runtime_schema.sql to the same database..."
+echo "[3/5] Re-applying init/010_ingestion_runtime_schema.sql to the same database..."
 if ! docker exec "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db \
      -f /docker-entrypoint-initdb.d/010_ingestion_runtime_schema.sql \
      >/dev/null 2>"$WORKDIR/reapply.log"; then
@@ -201,18 +193,35 @@ if ! docker exec "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_d
 fi
 echo "      re-applied cleanly"
 
-echo "[6/6] Rerunning the publication-view and role tests after the re-application..."
-status=0
-run_tests "$WORKDIR/rerun.xml" "${RERUN_TESTS[@]}" || status=$?
+echo "[4/5] Applying the schema upgrade (python -m people_pubs.schema upgrade)..."
+set +e
+(cd "$DB_DIR" && run_isolated "$PYTHON" -m people_pubs.schema upgrade) 2>&1 | mask_password
+status="${PIPESTATUS[0]}"
+set -e
 if [ "$status" -ne 0 ]; then
-  echo "FAIL: the rerun tests exited with status $status after the re-application." >&2
+  echo "FAIL: the schema upgrade exited with status $status." >&2
   pg_diagnose
   exit "$status"
 fi
 
-echo "PASS: integration suite, runtime-patch re-application and view and role rerun on a disposable database."
+echo "[5/5] Running the integration suite (run_integration_tests.sh${*:+ $*})..."
+status=0
+run_tests "$WORKDIR/suite.xml" "$@" || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "FAIL: the integration suite exited with status $status." >&2
+  pg_diagnose
+  exit "$status"
+fi
+
+echo "PASS: integration suite on a disposable database the baseline was applied to twice before its schema upgrade."
 
 echo "Checking the development restore helper with an explicit synthetic backup..."
 (cd "$DB_DIR" && run_isolated "$PYTHON" -m tests.restore_helper_check "$CONTAINER" "$WORKDIR") 2>&1 | mask_password
-run_tests "$WORKDIR/restored.xml" "${RERUN_TESTS[@]}"
-echo "PASS: development restore preserved data, schema support, ownership and role boundaries."
+status=0
+run_tests "$WORKDIR/restored.xml" "${RERUN_TESTS[@]}" || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "FAIL: the publication-view, date, policy and role tests exited with status $status after the restore." >&2
+  pg_diagnose
+  exit "$status"
+fi
+echo "PASS: development restore preserved data, schema support, the type and date policies, ownership and role boundaries."

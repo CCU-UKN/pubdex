@@ -808,6 +808,59 @@ assert rows[0] == list(item), rows[0]
 assert rows[1:] == [["" if value is None else str(value) for value in item.values()]], rows[1:]
 PY
 ok "docker compose run --rm -T ingest ... export_publications > publications.csv wrote that publication's row, UTF-8, and nothing else"
+bounded 60 dc exec -T postgres psql -U postgres -d people_db -XAt -v ON_ERROR_STOP=1 \
+    -c 'SELECT mode, cardinality(types) FROM app.canon_type_policy; SELECT mode FROM app.canon_date_policy' \
+    > "$WORK/canon-policy.log" 2>&1 || { mask < "$WORK/canon-policy.log" | tail -n 20 >&2; fail "reading canon policies failed"; }
+[ "$(cat "$WORK/canon-policy.log")" = $'deny|13\nlegacy' ] \
+  || fail "the default policies are not deny with 13 types and legacy"
+ok "psql in the postgres service read the default type and date policies"
+
+policy_refresh() {
+  bounded 120 dc run --rm -T ingest python -m people_pubs.sync.attribution_rules recompute --refresh-only \
+    > "$WORK/policy-refresh.log" 2>&1 \
+    || { mask < "$WORK/policy-refresh.log" | tail -n 20 >&2; fail "refresh after a policy change failed"; }
+}
+bounded_input 60 dc exec -T postgres psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 \
+    > "$WORK/type-policy-set.log" 2>&1 <<'SQL'
+UPDATE app.canon_type_policy
+SET mode = 'allow', types = ARRAY['journal-article'],
+    note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
+SQL
+policy_refresh
+[ "$(bounded 60 dc exec -T postgres psql -U postgres -d people_db -XAtc \
+    'SELECT mode, array_to_string(types, chr(44)) FROM app.canon_type_policy')" = 'allow|journal-article' ] \
+  || fail "the type-policy UPDATE did not set the article-only policy"
+bounded_input 60 dc exec -T postgres psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 \
+    > "$WORK/type-policy-reset.log" 2>&1 <<'SQL'
+UPDATE app.canon_type_policy
+SET mode = 'deny',
+    types = ARRAY['dataset', 'data-set', 'posted-content', 'preprint',
+                  'peer-review', 'reference-entry', 'other', 'paratext',
+                  'editorial', 'erratum', 'data paper', 'software', 'working-paper'],
+    note = 'Reporting board, 2026-12-08: the default list again', updated_at = now();
+SQL
+policy_refresh
+for mode in online_first legacy; do
+  if [ "$mode" = online_first ]; then
+    note='Reporting board, 2026-12-01: the date a work first appeared counts'
+  else
+    note='Reporting board, 2026-12-08: the date rule withdrawn'
+  fi
+  bounded_input 60 dc exec -T postgres psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 \
+    -v mode="$mode" -v note="$note" \
+    -f - < "$ROOT/DB/queries/set_canon_date_policy.sql" > "$WORK/date-policy-set.log" 2>&1 \
+    || { mask < "$WORK/date-policy-set.log" | tail -n 20 >&2; fail "setting the date policy failed"; }
+  [ "$(wc -l < "$WORK/date-policy-set.log")" -eq 1 ] \
+    && grep -q "^CANON_DATE_POLICY result=success mode=$mode updated_at=" "$WORK/date-policy-set.log" \
+    || fail "the date-policy query did not print its single success line"
+  [ "$(bounded 60 dc exec -T postgres psql -U postgres -d people_db -XAtc \
+      'SELECT mode FROM app.canon_date_policy')" = "$mode" ] || fail "the date policy was not stored"
+  policy_refresh
+done
+[ "$(bounded 60 dc exec -T postgres psql -U postgres -d people_db -XAtc \
+    'SELECT mode, cardinality(types) FROM app.canon_type_policy')" = 'deny|13' ] \
+  || fail "the default type policy was not restored"
+ok "the type-policy UPDATE and date-policy query set both modes, with a separate refresh after each change"
 
 # --- 6. a password change in place ------------------------------------------------------
 

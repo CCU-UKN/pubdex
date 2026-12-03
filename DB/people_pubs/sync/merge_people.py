@@ -50,7 +50,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from people_pubs.db.connection import db_conn
-from people_pubs.db.people import merge_emails, pick_primary_email
+from people_pubs.db.people import merge_emails, person_is_internal, pick_primary_email
 from people_pubs.utils.identifiers import normalize_orcid
 
 
@@ -731,6 +731,21 @@ def _merge_single_row_identity(
     stats.notes.append(f"Deleted duplicate {table_name} row for person_id={drop_id}")
 
 
+def _move_authorships(conn: psycopg.Connection, *, keep_id: int, drop_id: int) -> None:
+    """Relink the dropped person's authorship rows to the kept person.
+
+    The moved rows name the kept person, so is_internal_at_ingest follows the
+    kept person's person_kind, whatever the dropped person's was.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE biblio.authorships "
+            "SET person_id = %s, is_internal_at_ingest = %s "
+            "WHERE person_id = %s",
+            (keep_id, person_is_internal(conn, keep_id), drop_id),
+        )
+
+
 def run_merge_people(
     conn: psycopg.Connection,
     keep_id: int,
@@ -783,11 +798,7 @@ def run_merge_people(
     if authorships_to_move:
         logging.info("  moving %s authorship row(s) %s -> %s", authorships_to_move, drop_id, keep_id)
         if not dry_run:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE biblio.authorships SET person_id = %s WHERE person_id = %s",
-                    (keep_id, drop_id),
-                )
+            _move_authorships(conn, keep_id=keep_id, drop_id=drop_id)
         stats.authorships_moved += int(authorships_to_move)
 
     override_rows = _scalar(

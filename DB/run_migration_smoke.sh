@@ -1,25 +1,33 @@
 #!/usr/bin/env bash
-# Schema smoke test: the baseline from an empty database, the schema upgrade,
-# then a second schema upgrade with nothing left to do, then re-application of
-# the runtime patch.
+# Schema smoke test: the baseline from an empty database, re-application of
+# the runtime patch, then the schema upgrade, then a second schema upgrade
+# with nothing left to do.
 #
 # Proves that DB/init/ bootstraps the baseline, the full schema of PubDex
 # 0.1.0, from an EMPTY PostgreSQL database, without the record of schema
-# changes; that the schema upgrade (python -m people_pubs.schema upgrade, run
+# changes; that the runtime patch (010_ingestion_runtime_schema.sql) is
+# idempotent: re-applying it to the baseline must succeed without errors,
+# leave every expected object in place, the login roles' use of the schema
+# holding the extensions included, and create no record; that it applies as
+# well after the maintenance role has been removed from this run's own
+# cluster, as in a database restored elsewhere, and does not create the role;
+# that the schema upgrade (python -m people_pubs.schema upgrade, run
 # as the deployments run it: as the superuser that applied the baseline, with
 # the password from the file PEOPLE_DB_PASSWORD_FILE names) then applies every
 # schema change of DB/schema/, records each in pubdex.schema_changes, leaves
 # app_readonly reading and app_writer writing every table of app, biblio and
 # activity and using every sequence there, and lets both read the record and
-# nothing else of it; and that a second schema upgrade finds nothing to do and
-# changes nothing, as status confirms. It also proves that the runtime patch
-# (010_ingestion_runtime_schema.sql) is idempotent: re-applying it to the
-# database must succeed without errors, leave every expected object in place,
-# the login roles' use of the schema holding the extensions included, and
-# leave the record as it was. A last re-application runs after the
-# maintenance role has been removed from this run's own cluster, as in a
-# database restored elsewhere: it must succeed as well, and must not create
-# the role.
+# nothing else of it; that schema change 0002 copies an attempt of the
+# attribution backfill, seeded on the baseline, into activity.backfill_attempts
+# and leaves the old table as it was; that schema change 0003 seeds the type
+# policy and replaces the memberships view with one that applies it; that
+# schema change 0004 adds the tracking policy of a Membership; that schema
+# changes 0005 and 0006 replace the date view, seed the date policy and give
+# the canonical view its tracking path and two more columns, leaving the
+# serving snapshot's columns as they were; and that a second schema upgrade
+# finds nothing to do and changes nothing, as status confirms. The runtime patch is re-applied before the schema upgrade, never
+# after it: re-applied to an upgraded database it would put back the
+# baseline's definitions of the views a schema change redefines.
 #
 # Runs against a disposable Docker container with its own data volume. Both
 # carry a unique per-run name and a run label, and PostgreSQL is published
@@ -415,6 +423,166 @@ END $$;
 SQL
 }
 
+# Schema change 0003 seeds the type policy, deny with the 13 default types,
+# and replaces biblio.publication_dedup_memberships with a view that reads it.
+check_type_policy() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM app.canon_type_policy WHERE singleton AND mode = 'deny' AND cardinality(types) = 13) THEN
+    RAISE EXCEPTION 'schema smoke failed: the type policy is not deny with the 13 default types';
+  END IF;
+  IF pg_get_viewdef('biblio.publication_dedup_memberships') NOT LIKE '%app.canon_type_policy%' THEN
+    RAISE EXCEPTION 'schema smoke failed: biblio.publication_dedup_memberships does not apply the type policy';
+  END IF;
+END $$;
+SQL
+}
+
+# Schema change 0004 adds the tracking policy of a Membership, NOT NULL with
+# the default when_mentioned and its check, the unique index the employment
+# upsert's ON CONFLICT names, and the index of the always Memberships. A
+# Membership seeded on the baseline before the schema upgrade has to get the
+# default.
+seed_membership() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+INSERT INTO app.people (person_kind, display_name) VALUES ('internal', 'Smoke Membership Person');
+INSERT INTO app.employments (person_id, org_name, start_date)
+SELECT person_id, 'Smoke Organisation', DATE '2021-03-01'
+FROM app.people WHERE display_name = 'Smoke Membership Person';
+SQL
+}
+
+check_tracking_policy() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM information_schema.columns
+    WHERE table_schema = 'app' AND table_name = 'employments' AND column_name = 'tracking_policy'
+      AND data_type = 'text' AND is_nullable = 'NO' AND column_default = '''when_mentioned''::text'
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: app.employments.tracking_policy is not text NOT NULL DEFAULT when_mentioned';
+  END IF;
+  IF NOT EXISTS (
+    SELECT FROM pg_constraint
+    WHERE conrelid = 'app.employments'::regclass AND conname = 'employments_tracking_policy_chk'
+      AND pg_get_constraintdef(oid) LIKE '%always%when_mentioned%'
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: the check of app.employments.tracking_policy is missing';
+  END IF;
+  IF NOT EXISTS (
+    SELECT FROM pg_indexes
+    WHERE schemaname = 'app' AND indexname = 'ux_employments_person_org_start'
+      AND indexdef LIKE 'CREATE UNIQUE INDEX % ON app.employments USING btree (person_id, org_name, start_date)'
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: the unique index of (person_id, org_name, start_date) is missing';
+  END IF;
+  IF NOT EXISTS (
+    SELECT FROM pg_indexes
+    WHERE schemaname = 'app' AND indexname = 'idx_employments_tracking_always'
+      AND indexdef LIKE '%WHERE (tracking_policy = ''always''::text)'
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: the index of the always Memberships is missing';
+  END IF;
+  IF (SELECT tracking_policy FROM app.employments e JOIN app.people p USING (person_id)
+      WHERE p.display_name = 'Smoke Membership Person') IS DISTINCT FROM 'when_mentioned' THEN
+    RAISE EXCEPTION 'schema smoke failed: a Membership of the baseline did not get when_mentioned';
+  END IF;
+END $$;
+SQL
+}
+
+# Schema changes 0005 and 0006: the date view reads the date readers, the
+# date policy is legacy with a note, the canonical view keeps its 14 columns
+# and appends canon_reason and canon_review_reasons, its serving snapshot keeps
+# its 15, and the tracking view is empty while no Membership is tracked always.
+check_canon_tracking() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+DO $$
+DECLARE
+  canon text[];
+  snapshot text[];
+BEGIN
+  IF pg_get_viewdef('biblio.publications_with_pub_date') NOT LIKE '%publication_pub_date%' THEN
+    RAISE EXCEPTION 'schema smoke failed: biblio.publications_with_pub_date does not read the date readers';
+  END IF;
+  IF NOT EXISTS (SELECT FROM app.canon_date_policy WHERE singleton AND mode = 'legacy' AND btrim(note) <> '') THEN
+    RAISE EXCEPTION 'schema smoke failed: the date policy is not legacy with a note';
+  END IF;
+  SELECT array_agg(attname::text ORDER BY attnum) INTO canon FROM pg_attribute
+  WHERE attrelid = 'biblio.publications_canon'::regclass AND attnum > 0 AND NOT attisdropped;
+  SELECT array_agg(attname::text ORDER BY attnum) INTO snapshot FROM pg_attribute
+  WHERE attrelid = 'biblio.publications_canon_web'::regclass AND attnum > 0 AND NOT attisdropped;
+  IF cardinality(canon) <> 16 OR canon[15:16] <> ARRAY['canon_reason', 'canon_review_reasons']
+     OR canon[1:14] <> snapshot[1:14] OR cardinality(snapshot) <> 15
+     OR snapshot[15] <> 'snapshot_refreshed_at' THEN
+    RAISE EXCEPTION 'schema smoke failed: the canonical view has %, its snapshot %', canon, snapshot;
+  END IF;
+  IF EXISTS (SELECT FROM app.employments WHERE tracking_policy = 'always')
+     OR EXISTS (SELECT FROM biblio.publication_tracking_matches) THEN
+    RAISE EXCEPTION 'schema smoke failed: a Membership is tracked always or the tracking view is not empty';
+  END IF;
+END $$;
+SQL
+}
+
+# Schema change 0002 copies the attribution backfill's attempts from
+# activity.attribution_backfill_attempts into activity.backfill_attempts and
+# leaves the old table as it is. One attempt in the old table's shape, seeded
+# on the baseline before the schema upgrade, has to arrive intact.
+seed_attribution_attempt() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+INSERT INTO biblio.publications (doi, title, source_of_truth)
+VALUES ('10.5555/smoke-attribution-attempt', 'Smoke attribution attempt', 'orcid');
+INSERT INTO activity.attribution_backfill_attempts
+  (pub_id, attempt_count, first_attempt_at, last_attempt_at, last_outcome,
+   missing_before, missing_after, became_attributed)
+SELECT pub_id, 3, '2026-01-02T03:04:05Z', '2026-02-03T04:05:06Z', 'no_new_payload',
+       ARRAY['crossref'], ARRAY['crossref'], FALSE
+FROM biblio.publications WHERE doi = '10.5555/smoke-attribution-attempt';
+SQL
+}
+
+check_attribution_copy() {
+  docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM activity.backfill_attempts b
+    JOIN biblio.publications p ON p.pub_id = b.pub_id
+    WHERE p.doi = '10.5555/smoke-attribution-attempt'
+      AND b.backfill = 'attribution'
+      AND b.attempt_count = 3
+      AND b.first_attempt_at = '2026-01-02T03:04:05Z'
+      AND b.last_attempt_at = '2026-02-03T04:05:06Z'
+      AND b.last_outcome = 'no_new_payload'
+      AND b.details = '{"missing_before": ["crossref"], "missing_after": ["crossref"], "became_attributed": false}'::jsonb
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: the attribution attempt was not copied into activity.backfill_attempts';
+  END IF;
+  IF (SELECT count(*) FROM activity.backfill_attempts) <> 1 THEN
+    RAISE EXCEPTION 'schema smoke failed: activity.backfill_attempts holds more than the copied attempt';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM activity.attribution_backfill_attempts a
+    JOIN biblio.publications p ON p.pub_id = a.pub_id
+    WHERE p.doi = '10.5555/smoke-attribution-attempt'
+      AND a.attempt_count = 3 AND a.missing_after = ARRAY['crossref']
+  ) THEN
+    RAISE EXCEPTION 'schema smoke failed: activity.attribution_backfill_attempts lost the attempt it held';
+  END IF;
+  DELETE FROM biblio.publications WHERE doi = '10.5555/smoke-attribution-attempt';
+  IF EXISTS (SELECT 1 FROM activity.backfill_attempts)
+     OR EXISTS (SELECT 1 FROM activity.attribution_backfill_attempts) THEN
+    RAISE EXCEPTION 'schema smoke failed: deleting the publication left an attempt behind';
+  END IF;
+END $$;
+SQL
+}
+
 # The login roles may use the schema that holds the extensions -- citext and
 # its operators are found only then -- and may not create objects there;
 # maintenance reaches no application schema. `check_role_grants absent`
@@ -478,7 +646,8 @@ SQL
 
 # The record holds exactly the schema changes of DB/schema/, numbered from 1,
 # applied by this checkout's release; the application roles read it and
-# nothing else of the schema pubdex, maintenance and PUBLIC nothing of it;
+# nothing else of the schema pubdex, maintenance (where it exists) and PUBLIC
+# nothing of it;
 # app_readonly reads every table of app, biblio and activity, app_writer
 # writes each of them and uses each sequence there.
 check_schema_upgrade() {
@@ -512,7 +681,9 @@ BEGIN
      OR has_table_privilege('app_writer', 'pubdex.schema_changes', 'INSERT, UPDATE, DELETE, TRUNCATE')
      OR has_schema_privilege('app_readonly', 'pubdex', 'CREATE')
      OR has_schema_privilege('app_writer', 'pubdex', 'CREATE')
-     OR has_schema_privilege('maintenance', 'pubdex', 'USAGE')
+     -- In parentheses: PL/pgSQL ends an IF condition at its first THEN outside them.
+     OR (CASE WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = 'maintenance')
+              THEN has_schema_privilege('maintenance', 'pubdex', 'USAGE') ELSE false END)
      OR EXISTS (SELECT FROM pg_namespace n, aclexplode(n.nspacl) a
                 WHERE n.nspname = 'pubdex' AND a.grantee = 0) THEN
     RAISE EXCEPTION 'schema smoke failed: a role may do more with the record than read it';
@@ -559,37 +730,21 @@ check_role_grants present
 check_baseline_without_record
 echo "      OK — the baseline, without a record of schema changes"
 
-echo "[4/7] Applying the schema upgrade (python -m people_pubs.schema upgrade)..."
-schema_runner upgrade
-check_schema_upgrade
-check_objects
-check_role_grants present
-echo "      OK — ${#SCHEMA_CHANGES[@]} schema change(s) applied and recorded: ${SCHEMA_CHANGES[*]}"
-
-echo "[5/7] Applying the schema upgrade again: nothing is left to do..."
-record="$(record_snapshot)"
-schema_runner upgrade
-schema_runner status
-check_record_unchanged "$record" "the second schema upgrade"
-check_schema_upgrade
-echo "      OK — the second schema upgrade changed nothing"
-
 seed_legacy_internal_flags
 
-echo "[6/7] Re-applying 010_ingestion_runtime_schema.sql (idempotency)..."
+echo "[4/7] Re-applying 010_ingestion_runtime_schema.sql (idempotency)..."
 reapply_runtime_patch
 check_objects
 check_member_oa_view
 check_internal_flag_repair
 check_role_grants present
-check_record_unchanged "$record" "re-applying the runtime patch"
-check_schema_upgrade
-echo "      OK — patch re-applied cleanly, all objects still present"
+check_baseline_without_record
+echo "      OK — patch re-applied cleanly, all objects still present, still no record"
 
 # A database restored into another cluster can lack the maintenance role,
 # which only 000_init.sql creates; the runtime patch has to apply there too,
 # and must not create the role.
-echo "[7/7] Re-applying it once more after removing the maintenance role from this run's cluster..."
+echo "[5/7] Re-applying it once more after removing the maintenance role from this run's cluster..."
 docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -q -U postgres -d people_db <<'SQL'
 DROP OWNED BY maintenance;
 DROP ROLE maintenance;
@@ -598,8 +753,37 @@ reapply_runtime_patch
 check_objects
 check_member_oa_view
 check_role_grants absent
-check_record_unchanged "$record" "re-applying the runtime patch without the maintenance role"
+check_baseline_without_record
 echo "      OK — patch re-applied without the role, and did not create it"
+
+seed_attribution_attempt
+seed_membership
+
+echo "[6/7] Applying the schema upgrade (python -m people_pubs.schema upgrade)..."
+schema_runner upgrade
+check_schema_upgrade
+check_objects
+check_role_grants absent
+check_attribution_copy
+check_type_policy
+check_tracking_policy
+check_canon_tracking
+echo "      OK — ${#SCHEMA_CHANGES[@]} schema change(s) applied and recorded: ${SCHEMA_CHANGES[*]}"
+echo "      OK — the attribution backfill's attempt copied into activity.backfill_attempts; the old table kept it"
+echo "      OK — the type policy seeded and applied by the memberships view"
+echo "      OK — the tracking policy and the employment indexes added; the baseline's Membership got when_mentioned"
+echo "      OK — the date view replaced, the date policy legacy, canon's two columns appended, its snapshot's kept"
+
+echo "[7/7] Applying the schema upgrade again: nothing is left to do..."
+record="$(record_snapshot)"
+schema_runner upgrade
+schema_runner status
+check_record_unchanged "$record" "the second schema upgrade"
+check_schema_upgrade
+check_type_policy
+check_tracking_policy
+check_canon_tracking
+echo "      OK — the second schema upgrade changed nothing"
 
 echo "PASS: the schema upgrade applied every schema change of DB/schema/ once, and a second run had nothing to do."
 echo "PASS: schema bootstraps from empty DB and the runtime patch is re-runnable."

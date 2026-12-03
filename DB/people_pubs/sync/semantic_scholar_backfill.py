@@ -64,6 +64,7 @@ from people_pubs.sync.crossref_backfill import (
     update_publication_in_place,
     _clear_publication_doi,
 )
+from people_pubs.sync import backfill_attempts as attempts
 from people_pubs.sync.scaffold import BackfillStats, _debug_dump as _scaffold_debug_dump, _note_author_added, _record_pub_changes, _row_get as _scaffold_row_get
 
 
@@ -141,37 +142,49 @@ def _parse_pub_id_list(value: Optional[str]) -> Optional[List[int]]:
         raise SystemExit("--only-pub-id must be an integer or path to a CSV file.") from exc
 
 
+# This backfill's rows in activity.backfill_attempts.
+BACKFILL = "semantic"
+
+
 def iter_publications_to_backfill(
     conn: psycopg.Connection,
     only_pub_ids: Optional[List[int]],
     max_n: int,
     force: bool,
+    cooldown_days: int = 0,
 ) -> Iterable[PubRow]:
-    sql = """
+    """Queue mode (no explicit pub ids) serves never-tried rows first, then the
+    longest-untried, and rests rows tried within cooldown_days
+    (activity.backfill_attempts, backfill 'semantic'). Explicit pub ids keep
+    their order and never rest."""
+    sql = f"""
     SELECT
-      pub_id,
-      doi,
-      title,
-      year,
-      venue,
-      source_of_truth,
-      raw_json,
-      is_preprint
-    FROM biblio.publications
+      p.pub_id,
+      p.doi,
+      p.title,
+      p.year,
+      p.venue,
+      p.source_of_truth,
+      p.raw_json,
+      p.is_preprint
+    FROM biblio.publications p
+    {attempts.join_sql()}
     WHERE
-      (%(pub_ids)s::bigint[] IS NULL OR pub_id = ANY(%(pub_ids)s::bigint[]))
+      (%(pub_ids)s::bigint[] IS NULL OR p.pub_id = ANY(%(pub_ids)s::bigint[]))
       AND (
         %(force)s
-        OR raw_json IS NULL
-        OR NOT COALESCE(raw_json ? 'semantic', FALSE)
-        OR doi IS NULL
-        OR year IS NULL
-        OR venue IS NULL
+        OR p.raw_json IS NULL
+        OR NOT COALESCE(p.raw_json ? 'semantic', FALSE)
+        OR p.doi IS NULL
+        OR p.year IS NULL
+        OR p.venue IS NULL
       )
+      AND (%(pub_ids)s::bigint[] IS NOT NULL OR NOT {attempts.resting_sql()})
     ORDER BY
-      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN updated_at END ASC,
-      CASE WHEN %(pub_ids)s::bigint[] IS NOT NULL THEN array_position(%(pub_ids)s::bigint[], pub_id) END ASC,
-      pub_id ASC
+      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN a.last_attempt_at END ASC NULLS FIRST,
+      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN p.updated_at END ASC,
+      CASE WHEN %(pub_ids)s::bigint[] IS NOT NULL THEN array_position(%(pub_ids)s::bigint[], p.pub_id) END ASC,
+      p.pub_id ASC
     """
     if max_n and max_n > 0:
         sql += " LIMIT %(max_n)s"
@@ -180,9 +193,11 @@ def iter_publications_to_backfill(
         cur.execute(
             sql,
             {
+                "backfill": BACKFILL,
                 "pub_ids": only_pub_ids,
                 "max_n": max_n,
                 "force": bool(force),
+                "cooldown_days": int(cooldown_days),
             },
         )
         rows = cur.fetchall()
@@ -477,16 +492,23 @@ def run_semantic_backfill(
     search_count: int,
     debug_json: bool = False,
     debug_json_max_chars: int = 4000,
+    attempt_cooldown_days: int = attempts.DEFAULT_COOLDOWN_DAYS,
 ) -> BackfillStats:
     if merge_mode not in {"none", "doi", "doi+title"}:
         raise ValueError("merge_mode must be one of: none, doi, doi+title")
+    if attempt_cooldown_days < 0:
+        raise ValueError("attempt_cooldown_days must be >= 0")
 
     stats = BackfillStats()
     only_pub_ids = _parse_pub_id_list(only_pub_id)
     client = SemanticScholarClient(api_key=api_key or None, min_interval=sleep_s)
     try:
         with db_conn(dsn) as conn:
-            pubs = list(iter_publications_to_backfill(conn, only_pub_ids, max_n, force))
+            pubs = list(
+                iter_publications_to_backfill(
+                    conn, only_pub_ids, max_n, force, cooldown_days=attempt_cooldown_days
+                )
+            )
             if not pubs:
                 logging.info("No publications matched the backfill criteria.")
                 return stats
@@ -496,6 +518,7 @@ def run_semantic_backfill(
 
             for pub in pubs:
                 try:
+                    marker = attempts.stats_marker(stats)
                     backfill_one(
                         conn,
                         client,
@@ -512,27 +535,41 @@ def run_semantic_backfill(
                         debug_json_max_chars=debug_json_max_chars,
                         stats=stats,
                     )
+                    if not dry_run:
+                        # Commit per row, so that a later row's rollback keeps
+                        # this row's update and its attempt record.
+                        outcome = attempts.outcome_since(marker, stats)
+                        if attempts.record_attempt(conn, BACKFILL, pub.pub_id, outcome):
+                            stats.attempts_recorded += 1
+                        conn.commit()
                 except Exception:
                     stats.errors += 1
+                    stats.failed_pub_ids.add(pub.pub_id)
                     LOGGER.exception("Failed backfilling pub_id=%s", pub.pub_id)
                     if not dry_run:
                         try:
                             conn.rollback()
                         except Exception:
                             pass
+                        # A transaction of its own: the failed one was rolled back.
+                        if attempts.record_attempt(conn, BACKFILL, pub.pub_id, "error"):
+                            stats.attempts_recorded += 1
+                        conn.commit()
             if not dry_run:
                 conn.commit()
     finally:
         client.close()
 
     logging.info(
-        "semantic_scholar_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s errors=%s",
+        "semantic_scholar_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s errors=%s "
+        "attempts_recorded=%s",
         stats.processed,
         stats.matched,
         stats.updated,
         stats.merged,
         stats.skipped_no_match,
         stats.errors,
+        stats.attempts_recorded,
     )
     logging.info(
         "semantic_scholar_backfill changes: doi=%s title=%s year=%s venue=%s source_of_truth=%s raw_json=%s",
@@ -576,6 +613,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Rows per title-based search (default: 5).",
     )
     p.add_argument("--sleep", type=float, default=1.0, help="Seconds to sleep between API calls.")
+    p.add_argument(
+        "--attempt-cooldown-days",
+        type=int,
+        default=attempts.DEFAULT_COOLDOWN_DAYS,
+        help=(
+            "Queue mode only (ignored with --only-pub-id): skip rows whose last Semantic "
+            "Scholar attempt is newer than this many days, and serve never-tried rows "
+            "first. Errors (such as throttling) are always retried. Attempts are "
+            "recorded in activity.backfill_attempts (backfill 'semantic'; not under "
+            "--dry-run). 0 disables the cooldown. Default: 30."
+        ),
+    )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--source-token", default="semantic", help="Token to merge into source_of_truth.")
@@ -600,7 +649,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=4000,
         help="Limit debug JSON output size.",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.attempt_cooldown_days < 0:
+        p.error("--attempt-cooldown-days must be >= 0")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -626,6 +678,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         search_count=args.count,
         debug_json=args.debug_json,
         debug_json_max_chars=args.debug_json_max_chars,
+        attempt_cooldown_days=args.attempt_cooldown_days,
     )
 
 

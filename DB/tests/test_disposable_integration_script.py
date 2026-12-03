@@ -8,8 +8,10 @@ environment and print their connection string; the stub tests write the
 JUnit report pytest would. That proves, without Docker and without touching
 any existing service, that the runner creates uniquely named resources
 carrying its own ownership label, never pre-deletes, publishes only a loopback
-port, applies the schema upgrade once the database has bootstrapped and
-before the tests, binds every connection setting to the disposable database,
+port, re-applies the baseline's runtime patch once the database has
+bootstrapped and before the schema upgrade, never after it, applies the
+schema upgrade before the tests, binds every connection setting to the
+disposable database,
 keeps the password out of command lines and output, stops on a failed schema
 upgrade with its status, preserves the tests' exit status, fails on a skipped
 or empty run, and removes
@@ -41,6 +43,9 @@ LABEL_KEY = "pubdex.integration.run"
 PORT = "54321"
 RERUN_TESTS = [
     "tests/integration/test_publication_views_integration.py",
+    "tests/integration/test_publication_dates_integration.py",
+    "tests/integration/test_canon_type_policy_integration.py",
+    "tests/integration/test_canon_tracking_integration.py",
     "tests/integration/test_application_roles_integration.py",
 ]
 BASH = shutil.which("bash") or "/bin/bash"
@@ -237,6 +242,7 @@ class Fake:
         _executable(root / ".venv" / "bin" / "python", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         self.bindir = tmp_path / "bin"
         _executable(self.bindir / "docker", STUB_DOCKER)
+        _executable(self.bindir / "psql", "#!/bin/sh\nexit 0\n")
         # Records how `env` is called, then behaves as env: a launcher of the
         # form `env -i NAME=value ...` would show its values here.
         self.env_log = tmp_path / "env.log"
@@ -398,7 +404,7 @@ def test_tests_run_in_a_cleared_environment_bound_to_the_disposable_database(tmp
     assert proc.returncode == 0, proc.stderr
     password = fake.password()
     runs = fake.test_runs()
-    assert len(runs) == 3 and len(fake.schema_runs()) == 1
+    assert len(runs) == 2 and len(fake.schema_runs()) == 1
     for run in runs + fake.schema_runs():
         env = run["env"]
         assert set(env) - SHELL_VARIABLES == BOUND_ENVIRONMENT
@@ -431,25 +437,24 @@ def test_no_command_line_carries_the_password(tmp_path: Path) -> None:
     assert all(run["env"]["PGPASSWORD"] == password for run in fake.test_runs()), "the environment does"
 
 
-def test_schema_upgrade_then_suite_then_patch_reapplication_then_view_and_role_rerun(tmp_path: Path) -> None:
+def test_patch_reapplication_then_schema_upgrade_then_suite_then_restore_rerun(tmp_path: Path) -> None:
     fake = Fake(tmp_path)
     proc = fake.run("-k", "attribution")
     assert proc.returncode == 0, proc.stderr
     events = fake.events_list()
-    suite_at, views_at, restored_at = [i for i, e in enumerate(events) if e[0] == "tests"]
+    suite_at, restored_at = [i for i, e in enumerate(events) if e[0] == "tests"]
     upgrades = [i for i, e in enumerate(events) if e[0] == "schema"]
     reapplications = [i for i, e in enumerate(events) if e[0] == "docker" and "psql" in e]
     assert len(reapplications) == 1 and len(upgrades) == 1
     ready_at = max(i for i, e in enumerate(events) if e[0] == "docker" and "pg_isready" in e)
-    assert ready_at < upgrades[0] < suite_at < reapplications[0] < views_at, \
-        "schema upgrade once bootstrapped, then the suite, the re-application and the rerun"
+    assert ready_at < reapplications[0] < upgrades[0] < suite_at < restored_at, \
+        "once bootstrapped, the re-application, then the schema upgrade, the suite and the restore's rerun"
     assert events[upgrades[0]] == ["schema", "upgrade"]
     assert "/docker-entrypoint-initdb.d/010_ingestion_runtime_schema.sql" in events[reapplications[0]]
-    suite, views, restored = fake.test_runs()
-    assert restored_at > views_at and restored["argv"][-2:] == RERUN_TESTS
+    suite, restored = fake.test_runs()
+    assert restored["argv"][-len(RERUN_TESTS):] == RERUN_TESTS and "-k" not in restored["argv"]
     assert "-k" in suite["argv"] and not set(RERUN_TESTS) & set(suite["argv"]), "extra arguments go to the main run"
-    assert views["argv"][-2:] == RERUN_TESTS and "-k" not in views["argv"]
-    for run in (suite, views):
+    for run in (suite, restored):
         assert "-p" in run["argv"] and "no:cacheprovider" in run["argv"]
     assert "92 collected: 92 passed" in proc.stdout and "21 collected: 21 passed" in proc.stdout
 
@@ -472,17 +477,18 @@ def test_failing_tests_keep_their_exit_status_and_clean_up(tmp_path: Path) -> No
     assert proc.returncode == 3
     assert "the integration suite exited with status 3" in proc.stderr
     assert "--- diagnostics for run" in proc.stderr
-    assert len(fake.test_runs()) == 1, "no re-application after a failed suite"
+    assert len(fake.test_runs()) == 1, "no restore check after a failed suite"
     shown = fake.password() in proc.stdout + proc.stderr
     assert not shown, "no output shows the password"
     fake.assert_nothing_left()
 
 
-def test_view_rerun_failure_keeps_its_exit_status(tmp_path: Path) -> None:
+def test_a_failed_rerun_after_the_restore_keeps_its_exit_status(tmp_path: Path) -> None:
     fake = Fake(tmp_path, statuses=(0, 4), totals=((92, 0, 0, 0), (21, 1, 0, 0)))
     proc = fake.run()
     assert proc.returncode == 4
-    assert "after the re-application" in proc.stderr
+    assert "exited with status 4 after the restore" in proc.stderr
+    assert "--- diagnostics for run" in proc.stderr
     fake.assert_nothing_left()
 
 
@@ -520,12 +526,12 @@ def test_reapplication_errors_mask_the_password(tmp_path: Path) -> None:
     fake.assert_nothing_left()
 
 
-def test_reapplication_failure_stops_before_the_view_rerun(tmp_path: Path) -> None:
+def test_reapplication_failure_stops_before_the_schema_upgrade_and_the_tests(tmp_path: Path) -> None:
     fake = Fake(tmp_path, mode="reapply-fails")
     proc = fake.run()
     assert proc.returncode == 1
     assert "re-applying 010_ingestion_runtime_schema.sql failed" in proc.stderr
-    assert len(fake.test_runs()) == 1
+    assert fake.schema_runs() == [] and fake.test_runs() == []
     fake.assert_nothing_left()
 
 

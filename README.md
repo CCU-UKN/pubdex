@@ -10,6 +10,10 @@ versions of the same work into canonical records.
 Curator corrections — merged people, name aliases, duplicate decisions,
 detached authorships — are stored separately from the ingested data, so they
 survive re-ingestion and even a full rebuild of the publication table.
+Which publications the institution reports is data, not code: attribution
+rules, a type policy for the kinds of output, a tracking policy for each of
+a person's times at an organisation, and a date policy
+([`DB/CANON_POLICY.md`](DB/CANON_POLICY.md)).
 
 ## Origins and funding
 

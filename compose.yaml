@@ -44,11 +44,11 @@
 #
 # Settings, all optional, from the environment or a .env file next to this
 # file (DEPLOYMENT.md, "Settings"):
-#   PEOPLE_PUBS_IMAGE            the application image (ghcr.io/ccu-ukn/pubdex:0.2.0,
+#   PEOPLE_PUBS_IMAGE            the application image (ghcr.io/ccu-ukn/pubdex:0.3.0,
 #                                the release of this file), pulled only when
 #                                Docker does not have it; <name>:<tag>@sha256:<digest>
 #                                pins the release's image exactly
-#   PEOPLE_PUBS_POSTGRES_IMAGE   the PostgreSQL image (ghcr.io/ccu-ukn/pubdex-postgres:0.2.0,
+#   PEOPLE_PUBS_POSTGRES_IMAGE   the PostgreSQL image (ghcr.io/ccu-ukn/pubdex-postgres:0.3.0,
 #                                the release of this file), pulled and pinned
 #                                the same way
 #   PEOPLE_PUBS_HTTP_ADDRESS     host address the read service is published on (127.0.0.1)
@@ -64,7 +64,7 @@
 # passes signals on and reaps child processes, a read-only root file system
 # with a private /tmp, and no capabilities.
 x-application-image: &application-image
-  image: ${PEOPLE_PUBS_IMAGE:-ghcr.io/ccu-ukn/pubdex:0.2.0}
+  image: ${PEOPLE_PUBS_IMAGE:-ghcr.io/ccu-ukn/pubdex:0.3.0}
   pull_policy: missing
   init: true
   read_only: true
@@ -119,7 +119,7 @@ services:
   # postgres image that earlier releases ran (postgres.Dockerfile), so the
   # settings, volume and health check below are unchanged.
   postgres:
-    image: ${PEOPLE_PUBS_POSTGRES_IMAGE:-ghcr.io/ccu-ukn/pubdex-postgres:0.2.0}
+    image: ${PEOPLE_PUBS_POSTGRES_IMAGE:-ghcr.io/ccu-ukn/pubdex-postgres:0.3.0}
     pull_policy: missing
     restart: unless-stopped
     environment:

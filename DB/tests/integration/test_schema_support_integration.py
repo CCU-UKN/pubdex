@@ -22,6 +22,10 @@ from tests.integration.test_schema_runner_integration import (
 
 pytestmark = pytest.mark.integration
 
+#: This checkout's schema changes; a probe change is numbered after the last.
+LAST = len(schema.load_changes(schema.SCHEMA_DIR))
+PROBE = f"{LAST + 1:04d}_support_probe"
+
 
 @pytest.mark.parametrize("state, accepted", [("behind", False), ("level", True),
                                          ("ahead-compatible", True), ("ahead-incompatible", False)])
@@ -34,7 +38,7 @@ def test_read_service_and_ingestion_on_each_schema(databases, template, state, a
         compatible = state == "ahead-compatible"
         body = ("CREATE TABLE app.schema_support_probe (value text);" if compatible else
                 "ALTER MATERIALIZED VIEW biblio.publications_canon_web RENAME COLUMN title TO support_probe_title;")
-        changes = _changes(tmp_path, {"0002_support_probe.sql":
+        changes = _changes(tmp_path, {f"{PROBE}.sql":
             f"-- Changes a support probe.\n-- backward-compatible: {'yes' if compatible else 'no'}\n{body}\n"})
         assert _run("upgrade", dsn, changes)[0] == 0
     params = conninfo_to_dict(dsn)
@@ -90,10 +94,10 @@ def test_read_service_and_ingestion_on_each_schema(databases, template, state, a
 def test_a_recorded_database_one_change_behind_is_refused(databases, template, monkeypatch, tmp_path) -> None:
     dsn = _dsn_of(databases.create(template=template))
     assert _run("upgrade", dsn)[0] == 0
-    changes = _changes(tmp_path, {"0002_support_probe.sql":
+    changes = _changes(tmp_path, {f"{PROBE}.sql":
         "-- Adds a support probe.\n-- backward-compatible: yes\nSELECT 1;\n"})
     with psycopg.connect(dsn) as conn:
-        with pytest.raises(schema.Refused, match="missing schema changes: 0002_support_probe") as exc:
+        with pytest.raises(schema.Refused, match=f"missing schema changes: {PROBE}") as exc:
             schema.check_supported(conn, changes)
     assert exc.value.reason == schema.SCHEMA_UPGRADE_REQUIRED
     monkeypatch.setattr(schema, "SCHEMA_DIR", tmp_path / "schema")
@@ -106,8 +110,8 @@ def test_a_recorded_database_one_change_behind_is_refused(databases, template, m
         app = create_app(source)
         ready = get(app, "/readyz")
         assert ready.status_code == get(app, "/v0/publications").status_code == 503
-        assert "schema version 0001" in ready.json()["message"]
-        assert "supports 0002" in ready.json()["message"]
+        assert f"schema version {LAST:04d}" in ready.json()["message"]
+        assert f"supports {LAST + 1:04d}" in ready.json()["message"]
         assert get(app, "/livez").status_code == 200
     finally:
         source.close()
@@ -126,4 +130,4 @@ def test_a_recorded_database_one_change_behind_is_refused(databases, template, m
     assert ready.json()["message"] in result.stderr
     with psycopg.connect(dsn) as conn:
         assert conn.execute("SELECT count(*) FROM app.people").fetchone()[0] == 0
-    assert len(_record(dsn)) == 1
+    assert len(_record(dsn)) == LAST

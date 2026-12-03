@@ -61,6 +61,7 @@ from people_pubs.sync.crossref_backfill import (
     update_publication_in_place,
     _clear_publication_doi,
 )
+from people_pubs.sync import backfill_attempts as attempts
 from people_pubs.sync.scaffold import BackfillStats, _note_author_added, _parse_pub_id_list, _record_pub_changes, _row_get, _strip_orcid
 
 
@@ -368,44 +369,58 @@ class OpenAlexHTTP:
         return best
 
 
+# This backfill's rows in activity.backfill_attempts.
+BACKFILL = "openalex"
+
+
 def iter_publications_to_backfill(
     conn: psycopg.Connection,
     only_pub_ids: Optional[List[int]],
     max_n: int,
     force: bool,
+    cooldown_days: int = 0,
 ) -> Iterable[PubRow]:
-    sql = """
+    """Queue mode (no explicit pub ids) serves never-tried rows first, then the
+    longest-untried, and rests rows tried within cooldown_days
+    (activity.backfill_attempts, backfill 'openalex'). Explicit pub ids keep
+    their order and never rest."""
+    sql = f"""
     SELECT
-      pub_id,
-      doi,
-      title,
-      year,
-      venue,
-      source_of_truth,
-      raw_json,
-      is_preprint
-    FROM biblio.publications
+      p.pub_id,
+      p.doi,
+      p.title,
+      p.year,
+      p.venue,
+      p.source_of_truth,
+      p.raw_json,
+      p.is_preprint
+    FROM biblio.publications p
+    {attempts.join_sql()}
     WHERE
-      (%(pub_ids)s::bigint[] IS NULL OR pub_id = ANY(%(pub_ids)s::bigint[]))
+      (%(pub_ids)s::bigint[] IS NULL OR p.pub_id = ANY(%(pub_ids)s::bigint[]))
       AND (
         %(force)s
         OR
-        doi IS NULL
-        OR year IS NULL
-        OR venue IS NULL
-        OR raw_json IS NULL
-        OR NOT COALESCE(raw_json ? 'openalex', FALSE)
+        p.doi IS NULL
+        OR p.year IS NULL
+        OR p.venue IS NULL
+        OR p.raw_json IS NULL
+        OR NOT COALESCE(p.raw_json ? 'openalex', FALSE)
       )
+      AND (%(pub_ids)s::bigint[] IS NOT NULL OR NOT {attempts.resting_sql()})
     ORDER BY
-      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN updated_at END ASC,
-      CASE WHEN %(pub_ids)s::bigint[] IS NOT NULL THEN array_position(%(pub_ids)s::bigint[], pub_id) END ASC,
-      pub_id ASC
+      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN a.last_attempt_at END ASC NULLS FIRST,
+      CASE WHEN %(pub_ids)s::bigint[] IS NULL THEN p.updated_at END ASC,
+      CASE WHEN %(pub_ids)s::bigint[] IS NOT NULL THEN array_position(%(pub_ids)s::bigint[], p.pub_id) END ASC,
+      p.pub_id ASC
     LIMIT %(max_n)s;
     """
     with conn.cursor() as cur:
         cur.execute(
             sql,
             {
+                "backfill": BACKFILL,
+                "cooldown_days": int(cooldown_days),
                 "pub_ids": only_pub_ids,
                 "max_n": max_n,
                 "force": bool(force),
@@ -608,9 +623,12 @@ def run_openalex_backfill(
     rewrite_sot: Optional[str],
     refresh_authorships: bool,
     include_department: bool,
-) -> None:
+    attempt_cooldown_days: int = attempts.DEFAULT_COOLDOWN_DAYS,
+) -> BackfillStats:
     if merge_mode not in {"none", "doi", "doi+title"}:
         raise ValueError("merge_mode must be one of: none, doi, doi+title")
+    if attempt_cooldown_days < 0:
+        raise ValueError("attempt_cooldown_days must be >= 0")
 
     with db_conn(dsn) as conn:
         conn.autocommit = False
@@ -625,6 +643,7 @@ def run_openalex_backfill(
                 only_pub_ids=only_pub_ids,
                 max_n=max_n,
                 force=force,
+                cooldown_days=attempt_cooldown_days,
             )
         )
         if not pubs:
@@ -637,6 +656,7 @@ def run_openalex_backfill(
                 for p in pubs:
                     try:
                         stats.processed += 1
+                        marker = attempts.stats_marker(stats)
                         backfill_one(
                             conn,
                             oa,
@@ -650,20 +670,35 @@ def run_openalex_backfill(
                             stats=stats,
                         )
                         if not dry_run:
+                            # A record whose fields a more trusted source holds
+                            # adds nothing: no_new_payload, which rests like a no-match.
+                            outcome = attempts.outcome_since(marker, stats)
+                            if attempts.record_attempt(conn, BACKFILL, p.pub_id, outcome):
+                                stats.attempts_recorded += 1
                             conn.commit()
                     except Exception:
                         conn.rollback()
+                        stats.errors += 1
+                        stats.failed_pub_ids.add(p.pub_id)
                         LOGGER.exception("Failed backfilling pub_id=%s", p.pub_id)
+                        if not dry_run:
+                            # A transaction of its own: the failed one was rolled back.
+                            if attempts.record_attempt(conn, BACKFILL, p.pub_id, "error"):
+                                stats.attempts_recorded += 1
+                            conn.commit()
             finally:
                 oa.close()
 
     LOGGER.info(
-        "openalex_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s",
+        "openalex_backfill summary: processed=%s matched=%s updated=%s merged=%s skipped_no_match=%s errors=%s "
+        "attempts_recorded=%s",
         stats.processed,
         stats.matched,
         stats.updated,
         stats.merged,
         stats.skipped_no_match,
+        stats.errors,
+        stats.attempts_recorded,
     )
     LOGGER.info(
         "openalex_backfill changes: doi=%s title=%s year=%s venue=%s source_of_truth=%s raw_json=%s",
@@ -683,6 +718,7 @@ def run_openalex_backfill(
                 pubs = sorted(entry.get("pub_ids") or [])
                 added.append(f"person_id={pid} name='{name}' pubs={pubs}")
             LOGGER.info("openalex_backfill authors_added: %s", "; ".join(added))
+    return stats
 
 
 def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
@@ -719,6 +755,18 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         help="Include department fields in affiliation strings when available.",
     )
     p.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between OpenAlex requests.")
+    p.add_argument(
+        "--attempt-cooldown-days",
+        type=int,
+        default=attempts.DEFAULT_COOLDOWN_DAYS,
+        help=(
+            "Queue mode only (ignored with --only-pub-id): skip rows whose last OpenAlex "
+            "attempt is newer than this many days, and serve never-tried rows first. "
+            "Errors are always retried. Attempts are recorded in "
+            "activity.backfill_attempts (backfill 'openalex'; not under --dry-run). "
+            "0 disables the cooldown. Default: 30."
+        ),
+    )
     p.add_argument("--dry-run", action="store_true", help="Do not write to DB.")
     p.add_argument("--debug", action="store_true", help="Enable debug logging.")
     p.add_argument(
@@ -730,7 +778,10 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         "--rewrite-sot",
         help="Replace source_of_truth instead of merging.",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.attempt_cooldown_days < 0:
+        p.error("--attempt-cooldown-days must be >= 0")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -755,6 +806,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         rewrite_sot=args.rewrite_sot,
         refresh_authorships=args.refresh_authorships,
         include_department=args.department,
+        attempt_cooldown_days=args.attempt_cooldown_days,
     )
 
 

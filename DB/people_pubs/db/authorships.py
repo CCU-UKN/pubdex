@@ -20,8 +20,15 @@ from typing import Any, Dict, List, Optional
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from people_pubs.db.people import person_is_internal
+from people_pubs.db.people import person_is_internal, person_is_internal_sql
 from people_pubs.utils.identifiers import normalize_orcid
+
+# The flag of the row an ON CONFLICT (pub_id, author_position) update leaves
+# behind. That update keeps the stored person when there is one, so the flag
+# follows that person, not the person this payload matched.
+_RESULTING_PERSON_IS_INTERNAL_SQL = person_is_internal_sql(
+    "COALESCE(biblio.authorships.person_id, EXCLUDED.person_id)"
+)
 
 
 def compute_order_tag(position: int, n_authors: int) -> str:
@@ -116,8 +123,10 @@ def upsert_authorship(
     - Otherwise, key on (pub_id, author_position).
     - `paper_orcid` is sourced only from the paper/search payload.
     - `author_orcid` can carry a locally resolved/backfilled ORCID.
-    - `is_internal_at_ingest` reflects the linked person's `person_kind`, so
-      linking an external co-author does not make them an internal author.
+    - `is_internal_at_ingest` reflects the `person_kind` of the person the
+      row ends up linked to, so linking an external co-author does not make
+      them an internal author. When the position's stored row keeps its
+      person, the flag follows that stored person.
     """
     if dry_run:
         logging.info(
@@ -257,7 +266,7 @@ def upsert_authorship(
             # No existing (pub_id, person_id) row; safe to insert. We still
             # guard on (pub_id, author_position) so re-runs update in place.
             cur.execute(
-                """
+                f"""
                 INSERT INTO biblio.authorships (
                     pub_id,
                     person_id,
@@ -283,7 +292,7 @@ def upsert_authorship(
                     paper_affiliation        = COALESCE(EXCLUDED.paper_affiliation, biblio.authorships.paper_affiliation),
                     paper_orcid              = COALESCE(EXCLUDED.paper_orcid, biblio.authorships.paper_orcid),
                     is_corresponding         = EXCLUDED.is_corresponding,
-                    is_internal_at_ingest    = EXCLUDED.is_internal_at_ingest,
+                    is_internal_at_ingest    = {_RESULTING_PERSON_IS_INTERNAL_SQL},
                     order_tag                = EXCLUDED.order_tag,
                     equal_contrib_tag        = EXCLUDED.equal_contrib_tag,
                     author_name              = COALESCE(EXCLUDED.author_name, biblio.authorships.author_name),

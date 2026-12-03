@@ -138,21 +138,22 @@ def test_the_default_images_name_the_chart_version_without_digests(helm) -> None
 @pytest.mark.parametrize(
     "settings, api, postgresql",
     [
-        (["image.digest=sha256:" + "1" * 64, "postgresImage.digest=sha256:" + "2" * 64], "ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:{a}", "ghcr.io/ccu-ukn/pubdex-postgres:0.2.0@sha256:{p}"),
-        (["image.digest=", "postgresImage.digest="], "ghcr.io/ccu-ukn/pubdex:0.2.0", "ghcr.io/ccu-ukn/pubdex-postgres:0.2.0"),
+        (["image.digest=sha256:" + "1" * 64, "postgresImage.digest=sha256:" + "2" * 64], "ghcr.io/ccu-ukn/pubdex:{v}@sha256:{a}", "ghcr.io/ccu-ukn/pubdex-postgres:{v}@sha256:{p}"),
+        (["image.digest=", "postgresImage.digest="], "ghcr.io/ccu-ukn/pubdex:{v}", "ghcr.io/ccu-ukn/pubdex-postgres:{v}"),
         (["image.tag=", "postgresImage.tag=", "image.digest=sha256:" + "1" * 64, "postgresImage.digest=sha256:" + "2" * 64], "ghcr.io/ccu-ukn/pubdex@sha256:{a}", "ghcr.io/ccu-ukn/pubdex-postgres@sha256:{p}"),
         (["image.registry=", "image.repository=pubdex", "image.tag=local", "image.digest="], "pubdex:local",
-         "ghcr.io/ccu-ukn/pubdex-postgres:0.2.0"),
+         "ghcr.io/ccu-ukn/pubdex-postgres:{v}"),
     ],
     ids=["tag-and-digest", "tag-only", "digest-only", "no-registry"],
 )
 def test_image_references_are_built_from_their_parts(helm, settings: list, api: str, postgresql: str) -> None:
-    digests = {"a": "1" * 64, "p": "2" * 64}
+    # {v} is the chart's appVersion, the default tag of both images.
+    parts = {"a": "1" * 64, "p": "2" * 64, "v": _chart()["appVersion"]}
     args = [arg for setting in settings for arg in ("--set", setting)]
     for pod in pod_templates(helm.template(*DEFAULT, *args)):
         for container in containers(pod):
             expected = postgresql if container["name"] == "postgresql" else api
-            assert container["image"] == expected.format(**digests), container["name"]
+            assert container["image"] == expected.format(**parts), container["name"]
 
 
 @pytest.mark.parametrize("case", CASES)

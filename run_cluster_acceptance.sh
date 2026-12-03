@@ -1375,6 +1375,31 @@ schema_jobs() {  # the schema upgrade's Jobs in the namespace
 no_schema_job() { local jobs; jobs="$(schema_jobs)" && [ -z "$jobs" ]; }
 APPLIED='^schema: done: applied '        # a schema upgrade that applied what was outstanding
 NOTHING='^schema: nothing to do: '       # one that found nothing outstanding
+# What the schema upgrade from the preceding PubDex release does (steps 8 and
+# 33): it applies this checkout's schema changes that the preceding release
+# lacks, and finds nothing to do when this checkout adds none.
+if [ "$CHECKOUT_RECORD" = "$PRECEDING_RECORD" ]; then UPGRADE_DOES="$NOTHING"; else UPGRADE_DOES="$APPLIED"; fi
+schema_job_succeeded() { [ "$(k get job "$1" --output 'jsonpath={.status.succeeded}' 2>/dev/null)" = 1 ]; }
+# rollback_schema_job <phase>: after the rollback to revision 1 (steps 9 and
+# 34) revision 2's schema upgrade Job is gone with its revision. A preceding
+# release without schema changes, such as 0.1.0, has no schema upgrade, so no
+# such Job is left; a later one's chart has a Job of each revision, so the
+# rollback starts revision 1's Job again, which finds nothing to do: the
+# database already has every schema change that release knows.
+rollback_schema_job() {
+  if [ "$PRECEDING_RECORD" = none ]; then
+    wait_until 60 no_schema_job \
+      || fail "a schema upgrade Job outlived the rollback to revision 1, which has none ($1): $(schema_jobs | tr '\n' ' ')"
+    ok "revision 2's schema upgrade Job went with its revision; revision 1, PubDex $PRECEDING, has none"
+  else
+    wait_until "$WAIT_SECONDS" schema_job_succeeded "$RELEASE-schema-upgrade-1" \
+      || fail "revision 1's schema upgrade Job did not complete after the rollback ($1): $(schema_jobs | tr '\n' ' ')"
+    schema_job "$RELEASE-schema-upgrade-1" "$1" "$NOTHING"
+    [ "$(schema_jobs)" = "job.batch/$RELEASE-schema-upgrade-1" ] \
+      || fail "other schema upgrade Jobs than revision 1's after the rollback ($1): $(schema_jobs | tr '\n' ' ')"
+    ok "revision 2's schema upgrade Job went with its revision; revision 1's ran again and had nothing to do"
+  fi
+}
 
 PUB_ID=""
 publication_check() {  # publication_check <page file>: the demonstration's item, or a failure
@@ -1646,7 +1671,7 @@ checksum_before="$(k get deployment "$RELEASE-api" --output 'jsonpath={.spec.tem
 helm_run upgrade "$RELEASE" "$CHART" --values "$WORK/values-published.yaml" --values "$WORK/values-1.yaml" \
   --values "$WORK/values-2.yaml" --wait --wait-for-jobs --timeout "${WAIT_SECONDS}s"
 ok "helm upgrade --wait --wait-for-jobs in $((SECONDS - started))s"
-schema_job "$RELEASE-schema-upgrade-2" "revision 2" "$APPLIED"
+schema_job "$RELEASE-schema-upgrade-2" "revision 2" "$UPGRADE_DOES"
 record_is eval_sql "$CHECKOUT_RECORD" "revision 2"
 ok "the database records this checkout's schema changes, $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -), applied by $(applied)"
 check_revision "revision 2" "$APP_TAG" "$PG_TAG" 2 DEBUG
@@ -1667,9 +1692,9 @@ helm_run rollback "$RELEASE" 1 --wait --timeout "${WAIT_SECONDS}s"
 ok "helm rollback to revision 1 in $((SECONDS - started))s"
 check_revision "rollback" "$BASE_APP_REF" "$BASE_PG_REF" 1 INFO
 check_database "rollback"
+rollback_schema_job "rollback"
 record_kept eval_sql "rollback"
-wait_until 60 no_schema_job || fail "a schema upgrade Job outlived the rollback to revision 1, which has none: $(schema_jobs | tr '\n' ' ')"
-ok "the schema and its record stay as the upgrade left them; revision 2's schema upgrade Job went with its revision"
+ok "the schema and its record stay as the upgrade left them"
 read_back "rollback"
 ok "PubDex $PRECEDING's images serve the demonstration's publication on this checkout's schema"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
@@ -2929,7 +2954,7 @@ started=$SECONDS
 helm_run upgrade "$RELEASE" "$CHART" --values "$WORK/values-published.yaml" --values "$WORK/values-1.yaml" \
   --values "$WORK/values-2.yaml" --wait --wait-for-jobs --timeout "${WAIT_SECONDS}s"
 ok "helm upgrade --wait --wait-for-jobs in $((SECONDS - started))s"
-schema_job "$RELEASE-schema-upgrade-2" "floor revision 2" "$APPLIED"
+schema_job "$RELEASE-schema-upgrade-2" "floor revision 2" "$UPGRADE_DOES"
 record_is eval_sql "$CHECKOUT_RECORD" "floor revision 2"
 ok "the database records this checkout's schema changes, $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -), applied by $(applied)"
 check_revision "floor revision 2" "$APP_TAG" "$PG_TAG" 2 DEBUG
@@ -2949,9 +2974,9 @@ helm_run rollback "$RELEASE" 1 --wait --timeout "${WAIT_SECONDS}s"
 ok "helm rollback to revision 1 in $((SECONDS - started))s"
 check_revision "floor rollback" "$BASE_APP_REF" "$BASE_PG_REF" 1 INFO
 check_database "floor rollback"
+rollback_schema_job "floor rollback"
 record_kept eval_sql "floor rollback"
-wait_until 60 no_schema_job || fail "a schema upgrade Job outlived the rollback to revision 1, which has none: $(schema_jobs | tr '\n' ' ')"
-ok "the schema and its record stay as the upgrade left them; revision 2's schema upgrade Job went with its revision"
+ok "the schema and its record stay as the upgrade left them"
 read_back "floor rollback"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^3[[:space:]].*deployed.*Rollback to 1' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 3 is not the rollback to 1"; }

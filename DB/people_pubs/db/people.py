@@ -309,6 +309,11 @@ def upsert_employment(
 
     Exactly matches the INSERT .. ON CONFLICT block in update_orcid_db.process_person,
     with optional source/raw_json support.
+
+    emp["tracking_policy"] is the Membership's tracking policy, always or
+    when_mentioned. None, or no key, states no policy: a new row gets
+    when_mentioned and a stored row keeps its own. The ORCID profile refresh
+    states none, so it never resets a policy the roster set.
     """
     org_name = emp.get("org_name")
     if not org_name:
@@ -321,6 +326,7 @@ def upsert_employment(
     role = emp.get("role_title")
     source = emp.get("source") or "orcid"
     raw_json = emp.get("raw_json")
+    tracking_policy = emp.get("tracking_policy")
 
     with conn.cursor() as cur:
         if not start:
@@ -341,21 +347,23 @@ def upsert_employment(
                     end_date   = COALESCE(%s, app.employments.end_date),
                     is_current = %s,
                     source     = COALESCE(app.employments.source, %s),
-                    raw_json   = COALESCE(%s, app.employments.raw_json)
+                    raw_json   = COALESCE(%s, app.employments.raw_json),
+                    tracking_policy = COALESCE(%s, app.employments.tracking_policy)
                 WHERE app.employments.person_id = %s
                   AND app.employments.org_name = %s
                   AND app.employments.start_date IS NULL
                 """,
-                (dept, role, end, is_current, source, raw_json, person_id, org_name),
+                (dept, role, end, is_current, source, raw_json, tracking_policy, person_id, org_name),
             )
             if cur.rowcount == 0:
                 cur.execute(
                     """
                     INSERT INTO app.employments
-                        (person_id, org_name, department, role_title, start_date, end_date, is_current, source, raw_json)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        (person_id, org_name, department, role_title, start_date, end_date, is_current, source,
+                         raw_json, tracking_policy)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s, COALESCE(%s, 'when_mentioned'))
                     """,
-                    (person_id, org_name, dept, role, None, end, is_current, source, raw_json),
+                    (person_id, org_name, dept, role, None, end, is_current, source, raw_json, tracking_policy),
                 )
             return
 
@@ -373,16 +381,19 @@ def upsert_employment(
         cur.execute(
             """
             INSERT INTO app.employments
-                (person_id, org_name, department, role_title, start_date, end_date, is_current, source, raw_json)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                (person_id, org_name, department, role_title, start_date, end_date, is_current, source,
+                 raw_json, tracking_policy)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s, COALESCE(%s, 'when_mentioned'))
             ON CONFLICT (person_id, org_name, start_date) DO UPDATE
             SET department = EXCLUDED.department,
                 role_title = EXCLUDED.role_title,
                 end_date   = COALESCE(EXCLUDED.end_date, app.employments.end_date),
                 is_current = EXCLUDED.is_current,
-                raw_json   = COALESCE(EXCLUDED.raw_json, app.employments.raw_json)
+                raw_json   = COALESCE(EXCLUDED.raw_json, app.employments.raw_json),
+                tracking_policy = COALESCE(%s, app.employments.tracking_policy)
             """,
-            (person_id, org_name, dept, role, start, end, is_current, source, raw_json),
+            (person_id, org_name, dept, role, start, end, is_current, source, raw_json,
+             tracking_policy, tracking_policy),
         )
 
 
@@ -608,6 +619,12 @@ def _name_candidates(full_name: str) -> List[str]:
     return out
 
 
+#: The app.people.person_kind of the organisation's own researchers, the one
+#: kind that makes an authorship internal. Every other kind, and an author
+#: linked to no person, is external.
+INTERNAL_PERSON_KIND = "internal"
+
+
 def person_is_internal(
     conn: psycopg.Connection,
     person_id: Optional[int],
@@ -630,7 +647,26 @@ def person_is_internal(
         row = cur.fetchone()
     if not row:
         return False
-    return str(row["person_kind"]) == "internal"
+    return str(row["person_kind"]) == INTERNAL_PERSON_KIND
+
+
+def person_is_internal_sql(person_id_expr: str) -> str:
+    """The SQL form of `person_is_internal()`, for writers that work on sets.
+
+    Returns a boolean expression that is TRUE exactly when the person named by
+    `person_id_expr` exists and is internal, and FALSE otherwise, NULL
+    included. `person_id_expr` is a column or expression written in the
+    calling module, never a value from input. Writers that move or merge
+    authorship rows in one statement use it, so that the flag follows the
+    person each row ends up linked to.
+    """
+    return (
+        "COALESCE((SELECT kind_p.person_kind::text = '"
+        + INTERNAL_PERSON_KIND
+        + "' FROM app.people kind_p WHERE kind_p.person_id = "
+        + person_id_expr
+        + "), FALSE)"
+    )
 
 
 def lookup_internal_person_for_author(

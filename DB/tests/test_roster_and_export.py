@@ -271,11 +271,11 @@ def test_main_imports_a_roster_from_standard_input(monkeypatch, caplog):
 
 
 def test_a_row_that_cannot_be_read_writes_nothing(monkeypatch):
-    conn, seen = _offline(monkeypatch)
+    # The whole roster is read before a connection is opened.
+    monkeypatch.setattr(add_people, "db_conn", lambda dsn: pytest.fail("connected to the database"))
     _stdin(monkeypatch, (_ROSTER + _UNREADABLE_ROW).encode("utf-8"))
     with pytest.raises(SystemExit, match=r"line 4: field larger than field limit \(\d+\); nothing was written") as excinfo:
         add_people.main(["--csv", "-", "--no-orcid-lookup"])
-    assert len(seen) == 2 and conn.commits == 0, "the rows before it are not committed"
     _assert_quotes_nothing(str(excinfo.value))
 
 

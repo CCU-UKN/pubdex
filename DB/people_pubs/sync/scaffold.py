@@ -186,6 +186,8 @@ class BackfillStats:
     changed_raw: int = 0
     authorship_refreshed: int = 0
     authors_added: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    # Backfills: rows written to activity.backfill_attempts.
+    attempts_recorded: int = 0
 
 
 @dataclass

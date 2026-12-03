@@ -153,10 +153,15 @@ documents the command). `DB/init/`, the ***baseline***, never changes.
   missing or edited. A correction is a new schema change.
 - **The runtime patch of the baseline.** `DB/init/010_ingestion_runtime_schema.sql`
   recreates the serving views and functions with `CREATE OR REPLACE`.
-  Applied again — `DB/restore_db.sh` of the development setup does so after
-  a restore — it puts back its own definitions of those objects, while the
-  database's record still lists every schema change. A schema change that
-  redefines one of them is therefore undone by it.
+  Applied again to a database with a record of schema changes, it would put
+  back its own definitions of those objects while the record still lists
+  every schema change, so a schema change that redefines one of them, as
+  `0003` redefines `biblio.publication_dedup_memberships`, would be undone.
+  Nothing in the repository does that: `DB/restore_db.sh` applies the patch
+  only to a restored dump without the record and then runs the schema
+  upgrade, and the migration smoke test and the integration stage re-apply
+  it before their schema upgrade, never after. A new script that re-applies
+  it keeps to the same order.
 
 A new schema change raises the schema the application requires: from that
 version on, the read service is not ready and ingestion stops on a database

@@ -225,8 +225,9 @@ also gives the Kubernetes project's dates for them.
 
 ### What the server provides
 
-- **PostgreSQL 16.** The setup refuses other major versions. Only 16.15, on
-  a disposable server prepared as a managed one would be, has been tested.
+- **PostgreSQL 16.** The setup refuses other major versions. Only 16.16 and
+  16.15, each on a disposable server prepared as a managed one would be,
+  have been tested.
 - **A database for PubDex alone**, named `database.name` (default
   `people_db`), owned by an admin role that has `CREATEROLE`, or with a
   superuser as the admin role.
@@ -467,8 +468,8 @@ the setup Job, which would fail without the admin Secret.
 
 ### Limits of external mode
 
-- Only PostgreSQL 16.15 on a disposable server has been tested; no managed
-  database service has.
+- Only PostgreSQL 16.16 and 16.15 on a disposable server have been tested;
+  no managed database service has.
 - One installation per server, as above.
 - `helm uninstall` leaves the database, its schema and data, and the three
   roles on the server.
@@ -715,9 +716,83 @@ kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
   -- python -m people_pubs.sync.export_publications > publications.csv
 ```
 
-Name the pod `<release>-run`, as above, one run at a time. kubectl returns
-the command's exit status. If kubectl itself is interrupted, the pod may
-remain: `kubectl --namespace pubdex delete pod pubdex-run` (untested).
+Name the pod `<release>-run`, as above, one run at a time. Any ingestion
+command of `DB/SCRIPTS.md` runs this way. kubectl returns the command's exit
+status. If kubectl itself is interrupted, the pod may remain:
+`kubectl --namespace pubdex delete pod pubdex-run` (untested).
+
+The type and date policies decide the kinds of output and dates the
+canonical list admits ([`DB/CANON_POLICY.md`](DB/CANON_POLICY.md)). In
+evaluation mode, read them with psql in the PostgreSQL pod:
+
+```sh
+kubectl --namespace pubdex exec -i pubdex-postgresql-0 --container postgresql -- \
+  psql -U postgres -d people_db -X -v ON_ERROR_STOP=1 \
+  -c 'SELECT mode, types, note, updated_at FROM app.canon_type_policy; SELECT mode, note, updated_at FROM app.canon_date_policy'
+```
+
+Set the type policy in that pod, then refresh the serving snapshots:
+
+```sh
+kubectl --namespace pubdex exec -i pubdex-postgresql-0 --container postgresql -- \
+  psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 <<'SQL'
+UPDATE app.canon_type_policy
+SET mode = 'allow', types = ARRAY['journal-article'],
+    note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
+SQL
+kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
+  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --override-type=json \
+  --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
+  -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
+```
+
+Set the date policy with the query file from this checkout, then refresh:
+
+```sh
+kubectl --namespace pubdex exec -i pubdex-postgresql-0 --container postgresql -- \
+  psql -U postgres -d people_db -X -q -v ON_ERROR_STOP=1 -v mode=online_first \
+  -v note='Reporting board, 2026-12-01: the date a work first appeared counts' \
+  -f - < DB/queries/set_canon_date_policy.sql
+kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
+  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --override-type=json \
+  --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
+  -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
+```
+
+In external mode, use your own psql with the PostgreSQL server's connection
+settings and the database owner or `app_writer`, rather than the evaluation
+pod. These commands run on the operator's machine:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 \
+  -c 'SELECT mode, types, note, updated_at FROM app.canon_type_policy; SELECT mode, note, updated_at FROM app.canon_date_policy'
+psql -X -q -v ON_ERROR_STOP=1 <<'SQL'
+UPDATE app.canon_type_policy
+SET mode = 'allow', types = ARRAY['journal-article'],
+    note = 'Reporting board, 2026-12-01: published journal articles only', updated_at = now();
+SQL
+kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
+  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --override-type=json \
+  --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
+  -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
+psql -X -q -v ON_ERROR_STOP=1 -v mode=online_first \
+  -v note='Reporting board, 2026-12-01: the date a work first appeared counts' \
+  -f DB/queries/set_canon_date_policy.sql
+kubectl --namespace pubdex run pubdex-run -i --rm --restart=Never --quiet \
+  --image=ghcr.io/ccu-ukn/pubdex:0.2.0@sha256:868371ce79d94bb77ccd3fe570485b102d270c41f9d4cb311b028a9155de3c61 \
+  --override-type=json \
+  --overrides="$(kubectl --namespace pubdex get configmap pubdex-run --output 'jsonpath={.data.overrides}')" \
+  -- python -m people_pubs.sync.attribution_rules recompute --refresh-only
+```
+
+The four policy command blocks above have not run on a cluster in the suite.
+The date setter prints one success line after changing exactly one row, or
+fails without a change. Withdraw it with `-v mode=legacy` and a note that
+records why, then run the same refresh. Take a backup after changing a
+reporting policy ([Backup and restore](#backup-and-restore)).
 
 ### Importing a roster
 
@@ -1290,7 +1365,7 @@ names: each kubectl and helm command of the block is one those steps run,
 with the same long options.
 
 In the upgrades of steps 6 to 21 and 32 to 34, revision 1 is the preceding
-PubDex release, 0.1.0, as an operator has it installed: its chart,
+PubDex release, 0.2.0, as an operator has it installed: its chart,
 `charts/pubdex/` at the commit its entry in the [release
 record](releases/README.md) names, taken from the repository's history, and
 its published images by digest. The upgrade goes to this chart and to
@@ -1303,31 +1378,35 @@ example out of that test release's package file.
 | Section | Block | Ran by | Differences and limits |
 |---|---|---|---|
 | [The short path](#the-short-path) | `kubectl create namespace pubdex` | stage 9, steps 4, 14, 30 and 31 | step 14 created the Secret again, for the fresh install; on 1.35 the administrator created and labelled the namespace (step 30), and the namespace-scoped user created the Secret (step 31) |
-| [The short path](#the-short-path) | `helm install pubdex charts/pubdex --namespace pubdex --values values-demo.yaml` | stage 9, steps 6, 14 and 32 | step 14 installed this chart with the images under test, and with `--wait-for-jobs`, so that Helm waited for the schema upgrade's Job before it started the demonstration, in about 15 to 17 seconds. Steps 6 and 32 installed the chart of the preceding PubDex release, 0.1.0, taken from the repository's history, with its published images by digest, as the release the upgrade starts from: in about 15 to 21 seconds on 1.37, with the images on the node, and about 30 on 1.35, where the kubelet pulled both published images first |
+| [The short path](#the-short-path) | `helm install pubdex charts/pubdex --namespace pubdex --values values-demo.yaml` | stage 9, steps 6, 14 and 32 | step 14 installed this chart with the images under test, and with `--wait-for-jobs`, so that Helm waited for the schema upgrade's Job before it started the demonstration, in about 15 to 22 seconds. Steps 6 and 32 installed the chart of the preceding PubDex release, 0.2.0, taken from the repository's history, with its published images by digest, as the release the upgrade starts from: in about 14 to 23 seconds on 1.37, with the images on the node, and about 29 to 34 on 1.35, where the kubelet pulled both published images first |
 | [The short path](#the-short-path) | `kubectl --namespace pubdex port-forward` | stage 9, steps 7 and 32 | with `:8000` in place of `8000:8000`, so that kubectl chose a free local port |
 | [The short path](#the-short-path) | `helm test pubdex --namespace pubdex --timeout 300s` | stage 9, steps 7 and 32 | Python's HTTP client read both paths instead of curl |
 | [The short path](#the-short-path) | `kubectl --namespace pubdex delete pvc data-pubdex-postgresql-0 --wait=true` | stage 9, steps 13, 14 and 35 | |
 | [Secrets and TLS](#secrets-and-tls) | `create configmap pubdex-db-ca` | stage 9, steps 16 and 22 | the CA and the server's certificate came from a CA the run made |
-| [Installing with the setup Job](#installing-with-the-setup-job) | `helm install pubdex charts/pubdex --namespace pubdex --values charts/pubdex/examples/values-external.yaml` | stage 9, steps 16 and 22 | in step 16 with the chart of the preceding PubDex release, 0.1.0, taken from the repository's history, its own `examples/values-external.yaml` and its published application image by digest; with a non-superuser admin role on a PostgreSQL 16.15 server of the run's own, connected by TLS with `verify-full`, where that chart's setup applied the baseline. In step 22 this chart, packaged by `release.sh` as a test release of this checkout, installed from its package file, with the test release's two images set by local tag, on an empty database of the same server: its setup applied the baseline and its schema upgrade's hook this chart's schema changes after it, as the admin role, in about 12 seconds |
+| [Installing with the setup Job](#installing-with-the-setup-job) | `helm install pubdex charts/pubdex --namespace pubdex --values charts/pubdex/examples/values-external.yaml` | stage 9, steps 16 and 22 | in step 16 with the chart of the preceding PubDex release, 0.2.0, taken from the repository's history, its own `examples/values-external.yaml` and its published application image by digest; with a non-superuser admin role on a PostgreSQL 16.16 server of the run's own, connected by TLS with `verify-full`, where that chart's setup applied the baseline and its schema upgrade's hook schema change 0001. In step 22 this chart, packaged by `release.sh` as a test release of this checkout, installed from its package file, with the test release's two images set by local tag, on an empty database of the same server: its setup applied the baseline and its schema upgrade's hook this chart's schema changes after it, as the admin role, in about 12 seconds |
 | [Installing with the setup Job](#installing-with-the-setup-job) | `delete job,configmap,serviceaccount` | stage 9, step 19 | after an upgrade that ran the setup without the admin Secret and failed, and the routine upgrade after it: only the failed Job was left, with its pod, and the block deleted both. Helm had deleted the hooks that ran before the setup's Job, the schema upgrade's ServiceAccount among them, and the schema upgrade's Job never started. No run has left a ConfigMap or ServiceAccount of the setup behind |
 | [Installing without the setup Job](#installing-without-the-setup-job) | `docker volume create pubdex-initdb` | outside the suite, once, on 2026-11-16 | against a disposable PostgreSQL 16.15 server in Docker, prepared as [What the server provides](#what-the-server-provides) asks: an empty database owned by an admin role that has `CREATEROLE` and is no superuser, TLS from a CA of the run's own, checked by `verify-full`. The block ran twice: the first time it applied the schema; the second time it skipped the schema step, set the two roles' passwords again and left every object of the database as it was. The server authenticated every connection, the admin role's included, by SCRAM. The run's host name and directories replaced the placeholders, and the second `docker run` also got `--network` with the Docker network of the run, the only one that reached the server |
-| [Installing without the setup Job](#installing-without-the-setup-job) | `python -m people_pubs.schema upgrade` | outside the suite, once, on 2026-11-17 | against a disposable PostgreSQL 16.15 server in Docker, prepared as for the block above, which ran first each time. The block ran twice: the first time it applied schema change 0001 to the baseline as the admin role, which is no superuser, and that role owned the new schema `pubdex`; the second time it found nothing outstanding and left every object of the database and the record of the first run as they were. Its connections used TLS, checked by `verify-full`, and SCRAM. A local build of this checkout's application image replaced `ghcr.io/ccu-ukn/pubdex:0.2.0`, the run's host name and directories the placeholders, and `--network` the Docker network of the run, as above |
+| [Installing without the setup Job](#installing-without-the-setup-job) | `python -m people_pubs.schema upgrade` | outside the suite, once, on 2026-11-17 | against a disposable PostgreSQL 16.15 server in Docker, prepared as for the block above, which ran first each time. The block ran twice: the first time it applied schema change 0001 to the baseline as the admin role, which is no superuser, and that role owned the new schema `pubdex`; the second time it found nothing outstanding and left every object of the database and the record of the first run as they were. Its connections used TLS, checked by `verify-full`, and SCRAM. A local build of the application image of that day's checkout, at version 0.2.0, replaced `ghcr.io/ccu-ukn/pubdex:0.2.0`, the run's host name and directories the placeholders, and `--network` the Docker network of the run, as above |
 | [Installing without the setup Job](#installing-without-the-setup-job) | `--values my-values.yaml --set externalDatabase.setup.enabled=false` | stage 8 only, [`test_render_external.py`](charts/tests/test_render_external.py) | no cluster has installed a release without the setup; steps 19 and 23 switch it off for an upgrade only |
 | [Changing a password](#changing-a-password), evaluation mode | `020_role_passwords.sh --stdin` | stage 9, step 10 | wrote the three lines to a file of mode 600 and gave that file on standard input instead of a pipe |
 | [Changing a password](#changing-a-password), external mode | `create secret generic pubdex-db-admin` | stage 9, step 18 | the API server's record of created objects showed that the setup ran, and the schema upgrade's hook after it, which found nothing outstanding |
-| [Ingestion](#ingestion) | `create job --from=cronjob/pubdex-ingest-refresh` | stage 9, steps 16, 22, 24 and 25 | with the tasks `fixture` and `rules`: in step 16 with the chart and image of PubDex 0.1.0, revision 1 of the upgrade, and in step 22 with this chart and the image of a test release of this checkout; in steps 24 and 25 the task `fixture` alone ingested the demonstration again after an upgrade to another test release and after the rollback, and every row then carried the transform version of the image that ran. Once each job's pod had started, `kubectl logs --follow`, which `helm get notes` prints, followed its log to the end and printed what `kubectl logs` printed afterwards |
-| [Ingestion](#ingestion) | `people_pubs.sync.export_publications` | stage 9, steps 16 and 22 | in external mode, after the demonstration, with the chart and image of PubDex 0.1.0 (step 16) and with this chart and a test release's image (step 22): standard output held the CSV with the demonstration's publication, and standard error the export's log |
-| [Importing a roster](#importing-a-roster) | `people_pubs.sync.add_people --csv -` | stage 9, steps 16 and 22 | in external mode, with the chart and image of PubDex 0.1.0 (step 16) and with this chart and a test release's image (step 22), and the synthetic roster and `--no-orcid-lookup`, which keeps `add_people` from asking ORCID; without that option, and in evaluation mode, it has not run |
+| [Ingestion](#ingestion) | `create job --from=cronjob/pubdex-ingest-refresh` | stage 9, steps 16, 22, 24 and 25 | with the tasks `fixture` and `rules`: in step 16 with the chart and image of PubDex 0.2.0, revision 1 of the upgrade, and in step 22 with this chart and the image of a test release of this checkout; in steps 24 and 25 the task `fixture` alone ingested the demonstration again after an upgrade to another test release and after the rollback, and every row then carried the transform version of the image that ran. Once each job's pod had started, `kubectl logs --follow`, which `helm get notes` prints, followed its log to the end and printed what `kubectl logs` printed afterwards |
+| [Ingestion](#ingestion) | `people_pubs.sync.export_publications` | stage 9, steps 16 and 22 | in external mode, after the demonstration, with the chart and image of PubDex 0.2.0 (step 16) and with this chart and a test release's image (step 22): standard output held the CSV with the demonstration's publication, and standard error the export's log |
+| [Ingestion](#ingestion) | `SELECT mode, types, note, updated_at` | nothing | reading both policies in the evaluation PostgreSQL pod has not run on a cluster |
+| [Ingestion](#ingestion) | `UPDATE app.canon_type_policy` | nothing | setting the type policy in evaluation mode and refreshing has not run on a cluster |
+| [Ingestion](#ingestion) | `-f - < DB/queries/set_canon_date_policy.sql` | nothing | setting the date policy in evaluation mode and refreshing has not run on a cluster |
+| [Ingestion](#ingestion) | `-f DB/queries/set_canon_date_policy.sql` | nothing | the operator's own psql in external mode, with a refresh after each policy change, has not run on a cluster |
+| [Importing a roster](#importing-a-roster) | `people_pubs.sync.add_people --csv -` | stage 9, steps 16 and 22 | in external mode, with the chart and image of PubDex 0.2.0 (step 16) and with this chart and a test release's image (step 22), and the synthetic roster and `--no-orcid-lookup`, which keeps `add_people` from asking ORCID; without that option, and in evaluation mode, it has not run |
 | [Ingress and TLS](#ingress-and-tls) | `create secret tls pubdex-tls` | stage 8 only, [`test_render_network.py`](charts/tests/test_render_network.py) | neither command has run. Stage 8 lints both examples for Kubernetes 1.35 and 1.37 and renders them; stage 9, steps 5 and 31, has the API servers of 1.37 and 1.35 admit what each renders, the Ingress included, in a server-side dry run, which installs nothing. No ingress controller or certificate manager has run, and no request has passed through an Ingress |
 | [NetworkPolicy](#networkpolicy) | `label pod <pod> pubdex-client=true` | stage 9, step 12 | on a running pod without labels, which had failed to reach the read service; its next attempt after the label reached it |
-| [Upgrade](#upgrade) | `--values values-demo.yaml --values my-values.yaml` | stage 9, steps 8, 9 and 33 | from the chart and published images of PubDex 0.1.0, the preceding release, to this chart, with `--wait-for-jobs`, so that Helm waited for the schema upgrade's Job: the second file gave the images under test, a log level and two read service replicas; the Job applied this chart's schema changes, which the database then recorded, every pod was replaced, the data stayed, and PostgreSQL started on its volume without initialising it again. Step 9 ran the upgrade again after the rollback, with the images under test but not the log level and replicas, and its schema upgrade found nothing outstanding |
+| [Upgrade](#upgrade) | `--values values-demo.yaml --values my-values.yaml` | stage 9, steps 8, 9 and 33 | from the chart and published images of PubDex 0.2.0, the preceding release, to this chart, with `--wait-for-jobs`, so that Helm waited for the schema upgrade's Job: the second file gave the images under test, a log level and two read service replicas; the Job applied this chart's schema changes, which the database then recorded, every pod was replaced, the data stayed, and PostgreSQL started on its volume without initialising it again. Step 9 ran the upgrade again after the rollback, with the images under test but not the log level and replicas, and its schema upgrade found nothing outstanding |
 | [Upgrade](#upgrade), routine | `--set externalDatabase.setup.enabled=false --wait` | stage 9, steps 19 and 23 | without the admin Secret, after the API server had answered that it does not exist. The same upgrade without the switch ran first: its setup failed after 6 seconds, against the timeout of 300, `helm status` reported that revision `failed` and `helm history` the previous one still `deployed`, and the read service served on with its pods unchanged. Then the values changed the log level only, every read service pod was replaced, and the API server's record of created objects showed that neither the setup nor the schema upgrade ran. In step 23 the routine upgrade went to other images, those of a test release whose one schema change was outstanding, with `--timeout 30s`: it failed after 31 seconds with `UPGRADE FAILED: resource Deployment/pubdex-external/pubdex-api not ready. status: InProgress, message: Pending termination: 1`, and `helm status` reported that revision `failed`. Neither the setup nor the schema upgrade ran. The new read service pod ran but stayed not ready: its readiness probe failed with HTTP 503, and its `/readyz` answered with the reason `schema_upgrade_required` and a message naming the missing schema change and `python -m people_pubs.schema upgrade`. The previous pod stayed ready and served the publication |
-| [Upgrade](#upgrade), with the setup | `kubectl --namespace pubdex create secret generic pubdex-db-admin` | stage 9, steps 17, 18 and 24 | from the chart and image of PubDex 0.1.0 to this chart and the images under test with other values (step 17), where the schema upgrade's hook applied this chart's schema changes as the admin role after the setup, and for a password change (step 18), where it found nothing outstanding; the schema's objects kept their ids on the server. In step 24 the same upgrade, after the routine upgrade of step 23 had failed, went to that test release: its schema upgrade's hook applied the outstanding schema change, and the read service pod that had stayed not ready turned ready without being replaced, in about 20 seconds |
-| [Upgrading to a new release](#upgrading-to-a-new-release) | `helm upgrade pubdex pubdex-<version>.tgz --namespace pubdex --values values-demo.yaml` | stage 9, steps 8, 9 and 33 | with this checkout's chart directory, `charts/pubdex`, in place of a package file, as in the row of [Upgrade](#upgrade) above: from the chart and published images of PubDex 0.1.0, the preceding release, to this chart and the images under test, where the schema upgrade's Job applied this chart's schema changes and every pod was replaced. No evaluation-mode step has installed or upgraded from a package file; external mode did (steps 22 to 24) |
-| [Upgrading to a new release](#upgrading-to-a-new-release) | `helm upgrade pubdex pubdex-<version>.tgz --namespace pubdex` | stage 9, steps 17 and 24 | in step 24 from test release A to the package file of test release B1, after the routine upgrade of step 23 had failed: `tar -xzf` took `pubdex/examples/values-external.yaml` out of B1's package before Helm used it; step 22 took A's example out of A's package for the install. The setup ran, then the schema upgrade's hook applied B1's backward-compatible schema change as the admin role, and the read service pod that had stayed not ready turned ready without being replaced. In step 17 from the chart and image of PubDex 0.1.0 to this checkout's chart directory, with its checkout's example, where the hook applied this chart's schema changes. The images were set by local tag in the test releases' own values files |
+| [Upgrade](#upgrade), with the setup | `kubectl --namespace pubdex create secret generic pubdex-db-admin` | stage 9, steps 17, 18 and 24 | from the chart and image of PubDex 0.2.0 to this chart and the images under test with other values (step 17), where the schema upgrade's hook applied this chart's schema changes as the admin role after the setup, and for a password change (step 18), where it found nothing outstanding; the schema's objects kept their ids on the server. In step 24 the same upgrade, after the routine upgrade of step 23 had failed, went to that test release: its schema upgrade's hook applied the outstanding schema change, and the read service pod that had stayed not ready turned ready without being replaced, in about 11 to 20 seconds |
+| [Upgrading to a new release](#upgrading-to-a-new-release) | `helm upgrade pubdex pubdex-<version>.tgz --namespace pubdex --values values-demo.yaml` | stage 9, steps 8, 9 and 33 | with this checkout's chart directory, `charts/pubdex`, in place of a package file, as in the row of [Upgrade](#upgrade) above: from the chart and published images of PubDex 0.2.0, the preceding release, to this chart and the images under test, where the schema upgrade's Job applied this chart's schema changes and every pod was replaced. No evaluation-mode step has installed or upgraded from a package file; external mode did (steps 22 to 24) |
+| [Upgrading to a new release](#upgrading-to-a-new-release) | `helm upgrade pubdex pubdex-<version>.tgz --namespace pubdex` | stage 9, steps 17 and 24 | in step 24 from test release A to the package file of test release B1, after the routine upgrade of step 23 had failed: `tar -xzf` took `pubdex/examples/values-external.yaml` out of B1's package before Helm used it; step 22 took A's example out of A's package for the install. The setup ran, then the schema upgrade's hook applied B1's backward-compatible schema change as the admin role, and the read service pod that had stayed not ready turned ready without being replaced. In step 17 from the chart and image of PubDex 0.2.0 to this checkout's chart directory, with its checkout's example, where the hook applied this chart's schema changes. The images were set by local tag in the test releases' own values files |
 | [Upgrading to a new release](#upgrading-to-a-new-release) | `helm status pubdex --namespace pubdex` | stage 9, step 23 | in namespace `pubdex-external`, after the routine upgrade to test release B1, with `--timeout 30s`, had failed after 31 seconds with `UPGRADE FAILED: resource Deployment/pubdex-external/pubdex-api not ready. status: InProgress, message: Pending termination: 1`: `helm status` reported revision 2 `failed`, and the list of pods showed the previous pod `1/1 Running` and the new one `0/1 Running`, without restarts. The run also read `helm history`, the new pod's events (`Readiness probe failed: HTTP probe failed with statuscode: 503`), its `/readyz` and `/v0/publications` through a port forward, and its log |
-| [Rollback](#rollback) | `helm rollback pubdex 1` | stage 9, steps 9, 20, 25 and 34 | back to the chart and published images of PubDex 0.1.0: in evaluation mode after the upgrade above, where the rollback became revision 3 and the data and passwords stayed (steps 9 and 34); in external mode after a password change and a routine upgrade, without the admin Secret, where no setup hook ran (step 20). Each time this chart's schema changes and their record stayed, and 0.1.0 served the publication on that schema. In step 25 an external release rolled back from one test release of this checkout to another, an image rollback after a backward-compatible schema change, without the admin Secret: the schema and its record stayed, the older images served the publication, and their ingestion wrote on that schema |
-| [Uninstall](#uninstall) | `helm uninstall pubdex --namespace pubdex --wait --timeout 300s` | stage 9, steps 13, 14, 21, 26 and 35 | this chart in evaluation mode (steps 13 and 14); the chart of PubDex 0.1.0, after the rollback, in external mode without the admin Secret, where nothing was created (step 21); this chart as a test release in external mode, after a rollback, without the admin Secret (step 26); and on 1.35 (step 35) |
+| [Rollback](#rollback) | `helm rollback pubdex 1` | stage 9, steps 9, 20, 25 and 34 | back to the chart and published images of PubDex 0.2.0: in evaluation mode after the upgrade above, where the rollback became revision 3, revision 1's schema upgrade Job ran again and found nothing to do, and the data and passwords stayed (steps 9 and 34); in external mode after a password change and a routine upgrade, without the admin Secret, where no setup hook ran (step 20). Each time this chart's schema changes and their record stayed, and 0.2.0 served the publication on that schema. In step 25 an external release rolled back from one test release of this checkout to another, an image rollback after a backward-compatible schema change, without the admin Secret: the schema and its record stayed, the older images served the publication, and their ingestion wrote on that schema |
+| [Uninstall](#uninstall) | `helm uninstall pubdex --namespace pubdex --wait --timeout 300s` | stage 9, steps 13, 14, 21, 26 and 35 | this chart in evaluation mode (steps 13 and 14); the chart of PubDex 0.2.0, after the rollback, in external mode without the admin Secret, where nothing was created (step 21); this chart as a test release in external mode, after a rollback, without the admin Secret (step 26); and on 1.35 (step 35) |
 | [Backup and restore](#backup-and-restore) | `pg_dump -U postgres -Fc people_db` | nothing | stage 7 runs the same `pg_dump` on the Compose deployment |
 | [Backup and restore](#backup-and-restore) | `pg_restore -U postgres -d people_db` | nothing | stage 7 runs the same dump and restore on the Compose deployment |
 | [What identifies a deployment](#what-identifies-a-deployment) | `helm history pubdex --namespace pubdex` | stage 9, steps 9 and 18 | |

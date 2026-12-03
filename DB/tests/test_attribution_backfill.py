@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +37,7 @@ class _FakeConnection:
         self.committed = False
         self.commit_count = 0
         self.rollback_count = 0
+        self.events: list[str] = []
 
     def __enter__(self) -> "_FakeConnection":
         return self
@@ -49,9 +51,16 @@ class _FakeConnection:
     def commit(self) -> None:
         self.committed = True
         self.commit_count += 1
+        self.events.append("commit")
 
     def rollback(self) -> None:
         self.rollback_count += 1
+        self.events.append("rollback")
+
+    @contextmanager
+    def transaction(self):
+        # The backfill attempt recorder writes inside a savepoint.
+        yield
 
 
 def test_error_attempts_bypass_cooldown(monkeypatch) -> None:
@@ -68,7 +77,9 @@ def test_error_attempts_bypass_cooldown(monkeypatch) -> None:
         == []
     )
     assert "a.last_outcome = 'error'" in cursor.sql
-    assert cursor.params == {"cooldown_days": 30, "max_n": 50}
+    assert "LEFT JOIN activity.backfill_attempts a" in cursor.sql
+    assert "a.backfill = %(backfill)s" in cursor.sql
+    assert cursor.params == {"backfill": "attribution", "cooldown_days": 30, "max_n": 50}
 
 
 def test_attribution_selector_targets_a_missing_crossref_payload(monkeypatch) -> None:
@@ -126,11 +137,17 @@ def test_attribution_attempts_distinguish_errors_from_completed_lookups(
         "became_attributed": 1,
         "merged_away": 1,
     }
-    assert [row[1] for row in cursor.rows] == [
+    assert [row["outcome"] for row in cursor.rows] == [
         "error",
         "enriched",
         "no_new_payload",
     ]
+    # The attempts table every backfill shares: this job's rows are backfill
+    # 'attribution', and its evidence travels in details.
+    assert {row["backfill"] for row in cursor.rows} == {"attribution"}
+    by_pub = {row["pub_id"]: row["details"].obj for row in cursor.rows}
+    assert by_pub[2] == {"missing_before": ["crossref"], "missing_after": [], "became_attributed": True}
+    assert by_pub[1]["missing_after"] == ["crossref", "openalex"]
     assert conn.committed is True
 
 
@@ -165,9 +182,10 @@ def test_crossref_commits_success_before_isolating_later_failure(monkeypatch) ->
         _client: _Client,
         pub: SimpleNamespace,
         **_kwargs: Any,
-    ) -> None:
+    ) -> str:
         if pub.pub_id == 11:
             raise RuntimeError("synthetic provider failure")
+        return "updated"
 
     monkeypatch.setattr(crossref_backfill, "db_conn", lambda _dsn: conn)
     monkeypatch.setattr(crossref_backfill, "CrossrefHTTP", _Client)
@@ -193,7 +211,12 @@ def test_crossref_commits_success_before_isolating_later_failure(monkeypatch) ->
     )
 
     assert stats.processed == 2
-    assert conn.commit_count == 1
+    # The success (with its attempt row) is committed before the failure is
+    # rolled back; the failure's own 'error' attempt is then committed on its
+    # own, so the rollback cannot take it away.
+    assert conn.events == ["commit", "rollback", "commit"]
+    assert conn.commit_count == 2
     assert conn.rollback_count == 1
+    assert stats.attempts_recorded == 2
     assert stats.failed_pub_ids == {11}
     assert stats.errors == 1

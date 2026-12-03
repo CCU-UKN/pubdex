@@ -128,6 +128,8 @@ def _pin(name: str) -> str:
 TOOLS = {tool: Path(".tools") / f"{tool}-{_pin(f'PINNED_{tool.upper()}_VERSION')}" / tool
          for tool in ("helm", "kubectl", "kind")}
 HASH_PINS = {"helm": "PINNED_HELM_MEMBER_SHA256", "kubectl": "PINNED_KUBECTL_SHA256", "kind": "PINNED_KIND_SHA256"}
+# The preceding PubDex release of VERSION, whose chart and images are revision 1.
+PRECEDING = release_record.Record(ROOT).preceding()[0]
 
 
 def _preceding() -> dict:
@@ -603,8 +605,8 @@ def _break_tool(fake: Fake, tool: str) -> None:
         (lambda fake: fake.set("helm-version", "3.22.1"), "helm reports the version 'v3.22.1'"),
         (lambda fake: fake.set("kind-version", "0.31.0"), "not the pinned v0.33.0"),
         (lambda fake: shutil.rmtree(fake.root / "releases"), "the release record names no preceding PubDex release"),
-        (lambda fake: (fake.root / "releases" / "0.1.0" / "release.json").write_text("{}", encoding="utf-8"),
-         "releases/0.1.0/release.json: has the fields"),
+        (lambda fake: (fake.root / "releases" / PRECEDING / "release.json").write_text("{}", encoding="utf-8"),
+         f"releases/{PRECEDING}/release.json: has the fields"),
         (lambda fake: fake.set("commit-missing"), "A shallow clone lacks it; fetch the whole history"),
         (lambda fake: fake.edit_state(lambda state: state["images"].pop(SYFT_IMAGE)),
          "the pinned SBOM tool, Syft 1.57.2, is not on this machine; release.sh builds the test releases with it"),
@@ -1690,3 +1692,83 @@ def test_the_routine_upgrade_to_b1_tolerates_only_helm_s_own_failure_line(tmp_pa
     proc = subprocess.run([BASH, "-c", re.sub(r"\\\n", "", check).replace('"$WORK/', f'"{tmp_path}/')],
                           capture_output=True, text=True, check=False)
     assert (proc.returncode == 0) == warned, proc.stderr
+
+
+@pytest.mark.parametrize("checkout, expected", [
+    ("1 0001_schema_change_record " + "a" * 64, "nothing"),
+    ("1 0001_schema_change_record " + "a" * 64 + "\n2 0002_later_change " + "b" * 64, "applied"),
+], ids=["no-schema-change-since-the-preceding-release", "a-new-schema-change"])
+def test_the_upgrade_from_the_preceding_release_expects_what_its_schema_upgrade_does(checkout: str,
+                                                                                    expected: str) -> None:
+    """Steps 8 and 33 upgrade from the preceding PubDex release to this checkout.
+
+    Its schema upgrade applies the schema changes this checkout adds, and
+    has nothing to do when the checkout adds none, as a PubDex release that
+    changes no schema does.
+    """
+    text = _script()
+    definitions = [re.search(rf"^{name}=.*$", text, re.M).group(0) for name in ("APPLIED", "NOTHING")]
+    choice = re.search(r"^if \[ \"\$CHECKOUT_RECORD\" = \"\$PRECEDING_RECORD\" \]; then UPGRADE_DOES=.*$", text, re.M)
+    assert choice, "the script chooses what the upgrade from the preceding release does"
+    assert max(text.index("\nPRECEDING_RECORD="), text.index("\nCHECKOUT_RECORD=")) < choice.start(), \
+        "both records are read before the choice"
+    program = "\n".join([*definitions, choice.group(0), 'printf "%s" "$UPGRADE_DOES"'])
+    preceding = "1 0001_schema_change_record " + "a" * 64
+    proc = subprocess.run([BASH, "-c", program], capture_output=True, text=True, check=False,
+                          env={"PATH": os.environ["PATH"], "PRECEDING_RECORD": preceding, "CHECKOUT_RECORD": checkout})
+    assert proc.returncode == 0, proc.stderr
+    patterns = {"applied": "^schema: done: applied ", "nothing": "^schema: nothing to do: "}
+    assert proc.stdout == patterns[expected]
+    for step, phase in ((8, "revision 2"), (33, "floor revision 2")):
+        assert f'schema_job "$RELEASE-schema-upgrade-2" "{phase}" "$UPGRADE_DOES"' in _step(step), step
+
+
+ROLLBACK_STUBS = r"""
+fail() { echo "FAIL: $*"; exit 1; }
+ok() { echo "ok: $*"; }
+wait_until() { shift; "$@"; }
+no_schema_job() { [ -z "$JOBS" ]; }
+schema_jobs() { [ -z "$JOBS" ] || printf '%s\n' $JOBS; }
+schema_job_succeeded() { [ "$1" = pubdex-schema-upgrade-1 ] && [ "$SUCCEEDED" = 1 ]; }
+schema_job() { echo "schema_job $1 | $2 | $3"; }
+RELEASE=pubdex PRECEDING=0.2.0 WAIT_SECONDS=5 NOTHING='^schema: nothing to do: '
+"""
+RECORDED = "1 0001_schema_change_record " + "a" * 64
+
+
+@pytest.mark.parametrize("record, jobs, succeeded, outcome", [
+    ("none", "", "0", "ok: revision 2's schema upgrade Job went with its revision; revision 1, PubDex 0.2.0, has none"),
+    ("none", "job.batch/pubdex-schema-upgrade-2", "0",
+     "FAIL: a schema upgrade Job outlived the rollback to revision 1, which has none (rollback): "
+     "job.batch/pubdex-schema-upgrade-2 "),
+    (RECORDED, "job.batch/pubdex-schema-upgrade-1", "1",
+     "schema_job pubdex-schema-upgrade-1 | rollback | ^schema: nothing to do: \n"
+     "ok: revision 2's schema upgrade Job went with its revision; revision 1's ran again and had nothing to do"),
+    (RECORDED, "job.batch/pubdex-schema-upgrade-1", "0",
+     "FAIL: revision 1's schema upgrade Job did not complete after the rollback (rollback): "
+     "job.batch/pubdex-schema-upgrade-1 "),
+    (RECORDED, "job.batch/pubdex-schema-upgrade-1 job.batch/pubdex-schema-upgrade-2", "1",
+     "schema_job pubdex-schema-upgrade-1 | rollback | ^schema: nothing to do: \n"
+     "FAIL: other schema upgrade Jobs than revision 1's after the rollback (rollback): "
+     "job.batch/pubdex-schema-upgrade-1 job.batch/pubdex-schema-upgrade-2 "),
+], ids=["no-schema-upgrade-in-revision-1", "a-job-outlives-it", "revision-1-s-job-has-nothing-to-do",
+        "revision-1-s-job-does-not-complete", "another-job-is-left"])
+def test_the_rollback_to_revision_1_expects_what_its_chart_has(record: str, jobs: str, succeeded: str,
+                                                                outcome: str) -> None:
+    """Steps 9 and 34 roll back to the preceding PubDex release's chart.
+
+    One without schema changes, such as 0.1.0, has no schema upgrade Job; a
+    later one's has a Job of each revision, which the rollback runs again
+    and which finds nothing to do.
+    """
+    text = _script()
+    start = text.index("\nrollback_schema_job() {") + 1
+    function = text[start:text.index("\n}\n", start) + 3]
+    proc = subprocess.run([BASH, "-c", ROLLBACK_STUBS + function + 'rollback_schema_job "rollback"'],
+                          capture_output=True, text=True, check=False,
+                          env={"PATH": os.environ["PATH"], "PRECEDING_RECORD": record, "JOBS": jobs,
+                               "SUCCEEDED": succeeded})
+    assert proc.stdout.rstrip("\n") == outcome.rstrip("\n"), proc.stderr
+    assert proc.returncode == (1 if "FAIL: " in outcome else 0)
+    for step, phase in ((9, "rollback"), (34, "floor rollback")):
+        assert f'rollback_schema_job "{phase}"' in _step(step) and "no_schema_job" not in _step(step), step

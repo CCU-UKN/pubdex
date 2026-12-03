@@ -180,9 +180,16 @@ Restore specific files:
   -y
 ```
 
-By default, `restore_db.sh` now also:
+By default, `restore_db.sh` also:
 
-- applies `init/010_ingestion_runtime_schema.sql` after the dump restore
+- applies `init/010_ingestion_runtime_schema.sql` after the dump restore, only
+  when the restored database has no record of schema changes
+  (`pubdex.schema_changes`), as a dump from before the record existed has
+  none; never to a database with the record (section 3.2)
+- runs the schema upgrade, `python -m people_pubs.schema upgrade`, which
+  brings the restored database to the schema of this checkout: as
+  `--db-user` on `--db-name`, with the host, port and password of the
+  environment or `.env`
 - imports the timestamp-matched `people_curation_*.json` when present
 
 The development helper restores ownership as `--db-user` (normally
@@ -193,19 +200,23 @@ access to the schema record; an already recorded change is not replayed to
 repair grants. The canonical Compose procedure retains ownership too and
 does not apply the baseline patch.
 
-Use `--no-runtime-schema-patch` or `--no-curation` only when you intentionally
-want to skip those steps.
+Use `--no-runtime-schema-patch`, `--no-schema-upgrade` or `--no-curation`
+only when you intentionally want to skip those steps. With
+`--no-schema-upgrade` the database keeps the schema of the backup, which this
+checkout's application refuses while a schema change is outstanding.
 
 After restore, re-run:
 1. Section `2.5` (`./sync_db_role_passwords.sh --apply`).
 2. Section `2.6` (grants).
 3. Section `4.2` (sync server to all pgAdmin users).
-4. If the restored dump predates the current ingestion schema, apply
-   `init/010_ingestion_runtime_schema.sql` (the single idempotent runtime
-   patch; it also creates `biblio.publications_canon_web`).
+4. If you skipped the helper's schema steps, apply them by hand: on a
+   database without `pubdex.schema_changes` only, the runtime patch
+   `init/010_ingestion_runtime_schema.sql`, and then, on every database, the
+   schema upgrade (section 3.2).
 
 ```bash
 docker exec -i peopledb-postgres psql -U postgres -d people_db -v ON_ERROR_STOP=1 -f - < init/010_ingestion_runtime_schema.sql
+../.venv/bin/python -m people_pubs.schema upgrade
 ```
 
 ### 3.0.1 Curation backup cadence (operator notes)
@@ -282,15 +293,24 @@ Curation administration also relies on `biblio.authorships_curated` so manual
 attach/detach decisions are reapplied by selector rather than only by the
 current raw `pub_id` row state.
 
-Apply it manually after restoring older dumps:
+Apply it by hand only to a database **without** a record of schema changes,
+the table `pubdex.schema_changes`, such as one restored from a dump older than
+the record, and run the schema upgrade afterwards:
 
 ```bash
 docker exec -i peopledb-postgres psql -U postgres -d people_db -v ON_ERROR_STOP=1 -f - < init/010_ingestion_runtime_schema.sql
+../.venv/bin/python -m people_pubs.schema upgrade
 ```
 
-The restore helper applies this patch automatically by default. The manual
-command above is still useful when you intentionally skip the helper patch step
-or need to repair an already-restored database in place.
+Never apply it to a database that has the record. The schema changes it lists
+may redefine objects of this patch: `0003` replaces
+`biblio.publication_dedup_memberships` with a view that applies the canon type
+policy, `0005` replaces `biblio.publications_with_pub_date` with one that
+reads the date readers, and `0006` replaces `biblio.publications_canon` with
+one that has the tracking path ([`CANON_POLICY.md`](CANON_POLICY.md)). The
+patch would put back its own definitions while the record still lists the
+changes, so that no schema upgrade ever restores them. On such a database, run the schema upgrade alone.
+The restore helper follows this rule by default.
 
 ## 3.3 Migration Model And Re-Run Safety
 
@@ -309,7 +329,9 @@ schema change in `schema/`, which the schema upgrade applies and records:
   not transparent to a serving database** (contract corrected 2026-07-10;
   previously documented as "safe to re-apply at any time"). Its *end state*
   is idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE` throughout), and
-  `restore_db.sh` re-applies it automatically after every restore. However,
+  `restore_db.sh` applies it to a restored dump that has no record of
+  schema changes; on a database with the record it would undo the schema
+  changes that redefine its views (section 3.2). However,
   the file runs statement-by-statement under `psql` with no enclosing transaction, and it
   drops and recreates the serving view chain (`publications_clean` →
   `publications_canon` → `publications_canon_web`) and both materialized
@@ -348,10 +370,11 @@ never touches a real database):
 ```
 
 It bootstraps an empty PostgreSQL from `init/`, asserts the expected tables,
-views, and `pii.*` functions exist, applies the schema upgrade twice -- the
-second time with nothing left to do -- and checks the record and the roles'
-privileges, re-applies the `010` patch, and asserts everything is still in
-place. Note what it proves: final-state repeatability
+views, and `pii.*` functions exist, re-applies the `010` patch twice -- the
+second time after removing the `maintenance` role -- and asserts everything is
+still in place, then applies the schema upgrade twice -- the second time with
+nothing left to do -- and checks the record, the type, tracking and date
+policies, the canonical view's columns and the roles' privileges. Note what it proves: final-state repeatability
 on an empty database — it does not exercise mid-apply failure or concurrent
 readers (hence the maintenance-window rule above).
 

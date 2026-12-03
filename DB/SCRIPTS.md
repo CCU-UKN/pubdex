@@ -66,12 +66,19 @@ MAILTO=ops@example.org
   application roles to `pubdex.schema_changes`. Referenced roles must exist
   already or be restored from the globals file. It does not replay released
   schema changes to repair grants.
-- Supports explicit files via `--dump`/`--globals`/`--curation`,
-  auto-applies `init/010_ingestion_runtime_schema.sql` after restore by
-  default, and imports the timestamp-matched `people_curation_*.json` when
-  present.
-- Use `--no-globals`, `--no-curation`, or `--no-runtime-schema-patch` only for
-  intentional partial restores.
+- Supports explicit files via `--dump`/`--globals`/`--curation`. After the
+  dump it applies `init/010_ingestion_runtime_schema.sql` only when the
+  restored database has no record of schema changes (`pubdex.schema_changes`),
+  as a dump from before the record existed; it never re-applies it to a
+  database with the record, whose schema changes may redefine the baseline's
+  views. It then runs the schema upgrade (`python -m people_pubs.schema
+  upgrade`), as `--db-user` on `--db-name`, with the host, port and password
+  of the environment or `DB/.env`, and imports the timestamp-matched
+  `people_curation_*.json` when present.
+- Use `--no-globals`, `--no-curation`, `--no-runtime-schema-patch` or
+  `--no-schema-upgrade` only for intentional partial restores; with
+  `--no-schema-upgrade` the database keeps the backup's schema, which this
+  checkout's application refuses while a schema change is outstanding.
 - Example:
 ```
 ./restore_db.sh -y
@@ -81,8 +88,10 @@ The canonical Compose restore in `../DEPLOYMENT.md` retains both ownership
 and privileges and does not reapply the baseline patch. Its procedure is
 separate. `./run_disposable_integration.sh` exercises this development helper
 with an explicit disposable container and synthetic dump, with globals,
-curation, configuration loading and backup discovery disabled, then checks
-restored values, the schema record, ownership, schema support and role boundaries.
+curation, configuration loading and backup discovery disabled, once with a
+dump that has only the baseline and once with one that has the record, then
+checks restored values, the schema record, ownership, the type and date
+policies, the canonical view, schema support and role boundaries.
 
 ### DB role password sync helper
 `DB/sync_db_role_passwords.sh`
@@ -305,9 +314,11 @@ python3 DB/release_record.py preceding
   - `orcid_profiles_person` (3 months, limit 30)
   - `orcid_works_person` (14 days, limit 30)
   - `crossref_search_orcid_person` (14 days, limit 30)
-  - `crossref_backfill_query` (14 days query-scope)
-  - `semantic_backfill_query` (30 days query-scope)
-  - `dblp_backfill_query` (30 days query-scope)
+  - `crossref_backfill_query` (14 days query-scope; `--attempt-cooldown-days 30`, no title search;
+    a run with a failed publication exits 1 and is recorded as failed)
+  - `semantic_backfill_query` (30 days query-scope; `--attempt-cooldown-days 30`; searches by
+    title where the DOI lookup finds nothing)
+  - `dblp_backfill_query` (30 days query-scope; searches by title for a publication without a DOI)
   - `low_source_canon_backfill_query` (6 days query-scope; canon rows with fewer than 4 non-`unknown` `source_of_truth` tokens)
 - `stale_after_hours` exists for jobs a daily cron must not skip. With `stale_after_days: 1`, a
   10:00 cron whose previous run finished at 10:05 sees 23h55m elapsed, is judged not due, and
@@ -436,6 +447,11 @@ LIMIT 200;
   Employment matching decides which employments are stored on a person;
   attribution decides which publications reach `biblio.publications_canon`.
   Setting one does not set the other.
+- A matched employment updates the stored one with the same organisation
+  name and start date, or adds it. The refresh states no tracking policy:
+  an employment it adds gets `when_mentioned`, and one the roster gave a
+  policy keeps it ([`CANON_POLICY.md`](CANON_POLICY.md), *The tracking
+  policy*).
 - Example:
 ```
 export PEOPLE_PUBS_ORG_PATTERNS="Institute for Example Studies;exinst"
@@ -546,6 +562,23 @@ python -m people_pubs.sync.attribution_rules recompute --refresh-only
 Nothing is lost by changing your mind: `raw_json` is never modified, so any
 later rule can be re-derived from the untouched payloads.
 
+### Set the canon date policy
+`DB/queries/set_canon_date_policy.sql`
+
+Run this tracked query through psql with `-v mode=legacy|online_first` and
+`-v note=…`. It changes exactly one row of `app.canon_date_policy` or
+nothing, and prints one line after the commit:
+`CANON_DATE_POLICY result=success mode=<mode> updated_at=<timestamptz>`.
+The table refuses a blank or placeholder note for `online_first`.
+
+The type policy is set with a plain
+`UPDATE app.canon_type_policy SET mode = …, types = ARRAY[…], note = …, updated_at = now();`.
+After either policy change, run
+`python -m people_pubs.sync.attribution_rules recompute --refresh-only` and
+take a backup. [`CANON_POLICY.md`](CANON_POLICY.md) gives the rules, read
+queries, both setters and their verification; the deployment guides give
+the Compose and Kubernetes psql invocations.
+
 ### ORCID works -> publications/authorships
 `DB/people_pubs/sync/orcid_works.py`
 - Fetch ORCID works, enrich with Crossref, upsert publications/authorships.
@@ -566,9 +599,96 @@ Publication upsert provenance:
 - `--only-pub-id` accepts a single pub_id or a CSV file with one pub_id column.
 - `--source-token` sets the Crossref token in `source_of_truth`; when provided it replaces existing `crossref*` tokens (e.g., `crossref` -> `crossref-funding`).
 - `--sleep` adds a fixed delay between Crossref requests.
-- Example:
+- For this backfill the normalized DOI is the only automatic identity key.
+  It looks a publication up by its DOI; a publication without a DOI is a
+  candidate only with `--title-fallback`. The Semantic Scholar, DataCite and
+  OpenAlex backfills search by title whenever their DOI lookup finds
+  nothing, and the DBLP backfill for a publication without a DOI, with no
+  option needed (*Field precedence of the enrichment backfills* says what
+  they write).
+- `--title-fallback` (off by default): when Crossref has no record for the
+  DOI, or the publication has none, search Crossref by title and adopt the
+  best match. A candidate is accepted on title similarity alone (at least
+  0.70); the year only ranks candidates. Two different papers whose titles
+  differ in one word can score far above that, so every adoption is logged
+  as a warning and needs checking; *Repair of title-matched Crossref
+  payloads* below lists those it can find and undoes wrong ones on request.
+- Crossref answers a DOI that is an alias of another with a redirect to the
+  primary record. The backfill follows it, logs the alias, and keeps the
+  publication's own DOI; with `--merge-mode doi`, a publication that holds
+  the primary DOI merges with it. The stored payload carries the primary
+  DOI, so the repair below lists such a publication too.
+- Attempts: every processed publication's outcome (`updated`, `merged`,
+  `no_match` or `error`) is recorded in `activity.backfill_attempts` with
+  `backfill = 'crossref'`, not under `--dry-run`. A run over the queue (no
+  `--only-pub-id`) serves publications never tried first, then the longest
+  untried, and skips those tried within `--attempt-cooldown-days` (default
+  30; `0` turns the cooldown off); an `error` is always retried. It logs the
+  backlog: candidates, how many rest in the cooldown, how many are
+  eligible, and how many it examined. `--only-pub-id` keeps the given order,
+  skips nothing and still records.
+- Exit status 1 when any processed publication failed, so the scheduled
+  runner records the run as failed and the job stays due; otherwise 0.
+- Example (not run by the suite; the integration stage runs the backfill's
+  queue and attempt rules against a disposable database with Crossref
+  replaced):
 ```
 python -m people_pubs.sync.crossref_backfill --max 200 --merge-mode doi --debug
+```
+
+### Repair of title-matched Crossref payloads (DB-only)
+`DB/people_pubs/sync/repair_title_matched_backfill.py`
+- Lists the publications whose Crossref payload carries a DOI other than
+  their own: what the Crossref backfill's title search adopts, and what it
+  stores for a DOI that Crossref resolves as an alias of another. The
+  adopted title of an alias normally agrees with the publication's own. A
+  publication that had no DOI takes the DOI of its title match; this
+  command cannot tell it from a correct one and does not list it. Nor does
+  it list a publication that a title match merged, with `--merge-mode doi`,
+  with the publication holding the match's DOI. It reads only Crossref
+  payloads: the title matches of the other backfills are not listed.
+- Scores each adopted title against an independent title, from the
+  publication's ORCID payload, else its OpenAlex payload: `likely_correct`
+  (0.90 or more), `suspect` (0.70 to 0.90: a person should look),
+  `likely_wrong` (below 0.70), `no_independent_title` (never repaired).
+- **Reporting is the default**: counts per verdict and how many of the
+  publications are in the canonical set; `--out <file>` writes every listed
+  publication with its titles and score as CSV. It changes nothing.
+  `--apply` without `--repair` reports too.
+- `--repair` rehearses the repair of the publications scoring below
+  `--threshold` (default 0.90): it runs the repair in a transaction, logs
+  each publication and rolls the transaction back, so it fails where
+  `--apply` would fail and writes nothing. Only `--repair --apply` writes.
+  `--only-pub-id` (a list, or a CSV with a `pub_id` column such as the
+  audit) narrows the publications considered; the threshold still applies.
+- The repair removes the Crossref payload from `raw_json`, drops the token
+  `crossref` from `source_of_truth`, and restores the title from the
+  independent source. It keeps the publication, its DOI, year, venue and
+  authorships, the backfill's timestamp `raw_json.crossref_backfill` and the
+  payload's entries in `source_provenance`. A later Crossref backfill
+  without `--title-fallback` adopts nothing for it.
+- A publication whose `source_of_truth` is `crossref` alone cannot be
+  repaired: `source_of_truth` may not be empty, so the rehearsal and
+  `--apply` stop with an error and write nothing. Leave it out with
+  `--only-pub-id`.
+- After `--apply`, refresh the serving snapshots
+  (`python -m people_pubs.sync.attribution_rules recompute --refresh-only`)
+  and back up the database: the repair changed stored metadata. The
+  repair does not refresh them itself.
+- The ingestion role `app_writer` can run it; the schema upgrade never does.
+- Examples (not run by the suite as written; the integration stage runs the
+  report, the rehearsal and `--apply` through the module's `main()` on
+  synthetic damaged publications in a disposable database):
+```
+# Report only; the full list as CSV
+python -m people_pubs.sync.repair_title_matched_backfill --out title-matched.csv
+
+# Rehearse the repair: run it, then roll it back
+python -m people_pubs.sync.repair_title_matched_backfill --repair
+
+# Write the repair, then refresh the serving snapshots
+python -m people_pubs.sync.repair_title_matched_backfill --repair --apply
+python -m people_pubs.sync.attribution_rules recompute --refresh-only
 ```
 
 ### OpenAlex backfill (metadata enrichment)
@@ -583,6 +703,12 @@ python -m people_pubs.sync.crossref_backfill --max 200 --merge-mode doi --debug
 - `--only-pub-id` accepts a single pub_id or a CSV file with one pub_id column.
 - `--source-token` sets the OpenAlex token in `source_of_truth`.
 - `--sleep` adds a fixed delay between OpenAlex requests.
+- Attempts are recorded in `activity.backfill_attempts` with
+  `backfill = 'openalex'`, as for the Crossref backfill: outcomes `updated`,
+  `merged`, `no_match`, `no_new_payload` (a record whose fields a more
+  trusted source holds) or `error`; `--attempt-cooldown-days` (default 30)
+  rests the publications a queue run tried; errors are counted and always
+  retried.
 - Example:
 ```
 python -m people_pubs.sync.openalex_backfill --max 200 --merge-mode doi --debug
@@ -599,6 +725,11 @@ python -m people_pubs.sync.openalex_backfill --max 200 --merge-mode doi --debug
 - `--source-token` sets the Semantic Scholar token in `source_of_truth`.
 - `--count` controls the title-search rows; `--debug-json` prints Semantic Scholar JSON payloads.
 - `--sleep` adds a fixed delay between Semantic Scholar requests.
+- Attempts are recorded in `activity.backfill_attempts` with
+  `backfill = 'semantic'`, as for the Crossref backfill;
+  `--attempt-cooldown-days` (default 30) rests the publications a queue run
+  tried, and errors such as throttling are always retried. Each publication
+  is committed on its own, so a later failure keeps earlier updates.
 - Example:
 ```
 export SEMANTIC_SCHOLAR_API_KEY="..."
@@ -614,6 +745,10 @@ python -m people_pubs.sync.semantic_scholar_backfill --max 200 --merge-mode doi 
 - `--source-token` sets the DataCite token in `source_of_truth`.
 - `--count` controls the title-search rows; `--debug-json` prints DataCite JSON payloads.
 - `--sleep` adds a fixed delay between DataCite requests.
+- Attempts are recorded in `activity.backfill_attempts` with
+  `backfill = 'datacite'`, as for the Crossref backfill;
+  `--attempt-cooldown-days` (default 30) rests the publications a queue run
+  tried, and errors are always retried.
 - Example:
 ```
 python -m people_pubs.sync.datacite_backfill --max 200 --merge-mode doi --debug
@@ -684,15 +819,26 @@ a match:
     tokens record how a paper was *discovered*, so a row found via ORCID can never earn one by being
     re-fetched; the only lever is pulling a payload we do not hold and letting the
     attribution trigger re-read `raw_json`.
-  - Every attempt is written to `activity.attribution_backfill_attempts`, and
-    `--attempt-cooldown-days` (default 30) skips recently completed rows.
+  - Every attempt is written to `activity.backfill_attempts` with
+    `backfill = 'attribution'`, and `--attempt-cooldown-days` (default 30)
+    skips recently completed rows.
     Without this the selector never advances: a publication the provider simply
     does not hold stays "missing" forever and is re-served on every run.
 - `last_outcome = 'no_new_payload'` means all relevant provider calls completed
   without adding a missing payload. A per-publication provider exception is
   recorded as `last_outcome = 'error'`; error rows bypass the cooldown and are
-  eligible for the next scheduled run. `missing_before`/`missing_after` and
-  `attempt_count` preserve the audit context.
+  eligible for the next scheduled run. `details` holds `missing_before`,
+  `missing_after` and `became_attributed`, and `attempt_count` the number of
+  attempts: the audit context.
+- `activity.backfill_attempts` is the attempt memory of every backfill: one
+  row per backfill and publication. The provider backfills that
+  `backfill_all` runs over its own selection (`--only-pub-id`,
+  `--only-low-source-canon`, `--only-unattributed-missing-payload`) record
+  their attempts too, but rest nothing: the selection decides.
+  `activity.attribution_backfill_attempts` stays in the schema for the
+  PubDex releases before 0.3.0, which write it after an image rollback;
+  schema change `0002` copied its rows into `activity.backfill_attempts`,
+  and this release neither reads nor writes it.
 - Expect a `merged_away` count in the summary: `--merge-mode doi` deletes a row when a DOI collision
   makes it the loser of a merge. Its content moves to the winner, which the selector picks up on its
   own merits, so no attempt row is written for the deleted pub_id.
@@ -715,9 +861,12 @@ python -m people_pubs.sync.backfill_all --only-unattributed-missing-payload \
     --attempt-cooldown-days 30 --max 50 --merge-mode doi --force \
     --skip-semantic --skip-datacite --debug
 
-# How many candidates are left, and what the attempts say
-psql -c "SELECT last_outcome, count(*), max(attempt_count) FROM activity.attribution_backfill_attempts GROUP BY 1"
+# What the attempts of each backfill say
+psql -c "SELECT backfill, last_outcome, count(*), max(attempt_count) FROM activity.backfill_attempts GROUP BY 1, 2 ORDER BY 1, 2"
 ```
+These commands are not run by the suite; its integration stage runs the
+attribution backfill's attempt records and selector against a disposable
+database.
 
 ### Authorship source inspector
 `DB/people_pubs/sync/authorship_sources.py`
@@ -851,6 +1000,13 @@ python -m people_pubs.sync.manual_csv_dois --csv my_pubs.csv --report manual_csv
 `DB/people_pubs/sync/merge_publication_duplicates.py`
 - Merge multiple publication rows that share the same DOI.
 - Uses the shared canonical publication policy in `people_pubs.dedupe_policy`.
+- Authorship rows move, with their person, to their position on the kept
+  publication unless it is taken. Each moved row's internal flag follows its
+  person (see *Internal authors and the repair of their flags*).
+- When the kept publication already lists a moved row's person at another
+  position, the merge stops with `duplicate key value violates unique
+  constraint "authorships_pub_person_uniq"` and exit status 1, and changes
+  nothing. A run with `--dry-run` writes nothing and does not detect it.
 - Example:
 ```
 python -m people_pubs.sync.merge_publication_duplicates --doi 10.1234/abc123 --debug
@@ -965,6 +1121,43 @@ python -m people_pubs.sync.attach_authorship \
   --dry-run --debug
 ```
 
+### Internal authors and the repair of their flags (DB-only)
+`DB/people_pubs/sync/repair_internal_flags.py`
+- PubDex links external co-authors to person rows too, so a link alone does
+  not make an author internal. An authorship's
+  `biblio.authorships.is_internal_at_ingest` is TRUE exactly when the row is
+  linked to a person whom the roster marks internal
+  (`app.people.person_kind = 'internal'`), and FALSE for a row linked to any
+  other person or to no person. `biblio.publications_clean.internal_authors`,
+  which the read service serves, names the linked authors whose flag is TRUE.
+- Every writer sets the flag from the person the row ends up linked to: the
+  importers' authorship upsert, relink and attach, the Crossref DOI merge,
+  `merge_publication_duplicates` and `merge_people`. A curated `force_person`
+  override in `biblio.authorships_curated` follows the forced person's kind.
+- A row keeps the flag it was last written with, so it disagrees with its
+  person after that person's `person_kind` changes (for example through
+  `add_people --update-existing`). A re-ingestion of the publication corrects
+  its rows; `repair_internal_flags` corrects every row at once.
+- Without `--apply`, the command reports how many rows disagree, by cause, and
+  on how many publications; it prints no names and changes nothing. With
+  `--apply`, it sets each such row's flag from its person and refreshes the
+  serving snapshots through `biblio.refresh_serving_snapshots()`, in one
+  transaction: flags and snapshots change together, or nothing changes. When
+  no row disagrees, nothing is written and no snapshot is refreshed. The
+  ingestion role `app_writer` can run it; the schema upgrade never does.
+- Exit status: 0 when the report or the repair completed, 1 when the database
+  refused or failed it, 2 for a usage error.
+- Examples (not run by the suite as written; the integration stage runs the
+  report and `--apply` through the module's `main()` against a disposable
+  database):
+```
+# Report only
+python -m people_pubs.sync.repair_internal_flags
+
+# Fix the rows and refresh the serving snapshots
+python -m people_pubs.sync.repair_internal_flags --apply
+```
+
 ### Add people (single or CSV; ORCID required)
 `DB/people_pubs/sync/add_people.py`
 - Insert people into `app.people` + `app.identities_orcid` (and `pii.people_pii`).
@@ -1007,13 +1200,16 @@ Only `orcid` is required. Recognized columns:
 | `person_kind` | no | `internal` or `external`; blank falls back to `--person-kind` (default `internal`); anything else rejects the row |
 | `primary_email`, `emails`/`email` | no | Multiple emails split on `,`/`;`. Stored only in `pii.people_pii` — never exported or served to a reader |
 | `employment_org_name`, `employment_department`, `employment_role_title`, `employment_start_date`, `employment_end_date`, `employment_is_current`, `employment_source` | no | Employment is written only when `employment_org_name` is non-empty; other employment values without it log a warning and are skipped |
+| `employment_tracking_policy` | no | The employment's tracking policy: `always`, every publication of the person within the employment's dates counts, or `when_mentioned`, a publication counts when its metadata names the institution (also written `when mentioned` or `when-mentioned`, in any case). Blank states no policy: a new employment gets `when_mentioned` and a stored one keeps its own. Anything else, on any row, refuses the whole roster and nothing is written (below). The option `--employment-tracking-policy` sets it for a single person. The policy takes effect through the canon rules ([`CANON_POLICY.md`](CANON_POLICY.md), *The tracking policy*) |
 
 A safe synthetic demo roster lives at `DB/tests/fixtures/golden/demo_roster_minimal.csv`.
 
 #### Validation and error behavior
-- **The roster as a whole** — UTF-8 text, a byte-order mark allowed, whose first line is the header. An empty roster, one without an `orcid` column (a roster without its header row among them) or one that is not UTF-8 stops the run before it connects to the database; a line the CSV reader cannot read stops it with that line's number before the run's single commit, so nothing is written. A file that cannot be opened is reported with the reason, and `permission denied` with the standard-input alternative.
+- **The roster as a whole** — UTF-8 text, a byte-order mark allowed, whose first line is the header. An empty roster, one without an `orcid` column (a roster without its header row among them) or one that is not UTF-8 stops the run before it connects to the database. The whole roster is then read and checked before the run connects: a line the CSV reader cannot read stops it with that line's number, so nothing is written. A file that cannot be opened is reported with the reason, and `permission denied` with the standard-input alternative.
 - **Missing ORCID** — row rejected: `skipped_invalid` + `WARNING Skipping invalid row 3: Missing or invalid ORCID`, numbering the data rows from 1 and never quoting the row; the run continues.
 - **Malformed ORCID** (wrong shape, e.g. `not-an-orcid` or too few digits) — same as missing. A *format-valid* iD with a wrong ISO 7064 check digit — i.e. a mistyped iD that would otherwise become a durable identity key — is likewise rejected (`ORCID checksum invalid`; added 2026-07-10, closing the caveat previously documented here).
+- **Invalid tracking policy** — a value of `employment_tracking_policy` other than the ones above, on any row, refuses the whole roster before the run connects: each such row is logged at error level as `row 2: employment_tracking_policy: Invalid employment_tracking_policy; expected always|when_mentioned or blank`, numbering the data rows from 1 and without quoting the value; nothing is written, and the run exits with status 1 and `add_people: refusing to import — 1 validation error(s) in 3 row(s). Nothing was written; fix the rows listed above and rerun.` (the second number counts every row of the roster). This applies to `--dry-run` too. Every other invalid row is skipped as described here.
+- **Employment identity** — an employment is the same one again when its person, `employment_org_name` and `employment_start_date` match, or, without a start date, its person and `employment_org_name`; a rerun with `--update-existing` updates it instead of adding a second one, and `app.employments` holds one dated employment per person, organisation and start date.
 - **Duplicate ORCID** (vs. the DB or an earlier row in the same file) — skipped with `INFO Skipping existing ORCID ... (person_id=...)` and counted as `skipped_existing`; with `--update-existing` the existing person is updated instead. `ON CONFLICT DO NOTHING` guards on `app.identities_orcid` and `app.person_keys` back this at the DB level, so re-imports never duplicate people (idempotent).
 - **Duplicate local member ID** — not applicable by design: the roster carries no institution-supplied ID column. ORCID is the required stable roster key (its duplicate handling is above), and `app.people.person_id` — assigned by the database at import — is the local member ID afterwards. `person_id` is **not** stable across a rebuild from CSV; anything external that needs a durable member reference should key on ORCID. If an institutional ID (LDAP uid, HR number) is ever adopted, it goes into `app.person_keys` as a new `key_type` — never as an email, and never as a new column on `app.people`.
 - **Database errors on a row** — `errors` + `logging.exception`, then a rollback to a per-record savepoint (2026-07-10; previously a full `conn.rollback()` that also discarded rows inserted earlier in the same run while their counters survived into the summary). Only the failing record's writes are discarded; earlier and later rows commit normally at the end of the run, and the stats summary counts exactly what was persisted. Re-imports stay idempotent, so re-running after fixing the cause adds just the failed rows (covered by `tests/integration/test_add_people_partial_failure.py`).
@@ -1103,7 +1299,12 @@ ORDER BY rights_tier;
 `DB/people_pubs/sync/merge_people.py`
 - Merge one duplicate `app.people.person_id` into a canonical `person_id`.
 - Rewires live `person_id` references across `app`, `biblio`, `activity`, and `pii`.
+  Moved authorship rows take the kept person's internal flag.
 - Merges refresh state, selected ORCID identities, person keys, manual aliases, and `pii.people_pii`.
+- Moves the dropped person's Memberships (`app.employments`) as they are. When both people have a Membership
+  with the same organisation and start date, the merge stops with `duplicate key value violates unique
+  constraint "ux_employments_person_org_start"` and exit status 1, and changes nothing. A preview (without
+  `--execute`) writes nothing and does not detect it.
 - ORCIDs are not silently merged: choose which ORCID(s) to keep with `--keep-orcid`, or run interactively and the script will ask.
 - If `--keep-person-id` / `--drop-person-id` are omitted in an interactive terminal, the script will ask for them.
 - Aborts if both people already appear on the same publication in `biblio.authorships`.

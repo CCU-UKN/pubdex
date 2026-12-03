@@ -11,6 +11,55 @@ from __future__ import annotations
 # stamped into biblio.publications.source_provenance[*].transform_version.
 # It is not the release version of PubDex images and releases (VERSION in
 # the repository root).
+# 1.14.0 (2026-12-03): the Crossref backfill stamps raw_json.crossref_backfill
+# with the time of the backfill alone. repair_title_matched_backfill lists
+# every row whose Crossref payload carries a DOI other than the row's own;
+# --repair runs the repair and rolls it back, --repair --apply commits it, and
+# the repair removes the payload and the source_of_truth token crossref and
+# restores the title. The operator refreshes the snapshots afterwards. No
+# importer transform changed, so apart from this stamp importers write the
+# same rows.
+# 1.13.0 (2026-12-02): add_people reads and checks the whole roster before it
+# opens a connection. A row with an unknown employment_tracking_policy
+# refuses the whole roster: each such row is logged by number and column,
+# nothing is written and the run exits 1. No importer transform changed, so
+# apart from this stamp importers write the same rows.
+# 1.12.0 (2026-12-02): merge_people moves the dropped person's employments as
+# they are, so a merge of two people who both have an employment with the
+# same organisation and start date stops on the unique index of schema change
+# 0004 and changes nothing. merge_publication_duplicates moves each authorship
+# row with its person, so a merge in which the kept publication already lists
+# that person at another position stops on the unique index of
+# (pub_id, person_id) and changes nothing. No importer transform changed, so
+# apart from this stamp importers write the same rows.
+# 1.11.0 (2026-12-02): canon policies are set with SQL and followed by a
+# separate snapshot refresh. No importer transform changed, so apart from
+# this stamp importers write the same rows.
+# 1.10.0 (2026-12-01): no importer transform changed, so apart from this
+# stamp importers write the same rows.
+# 1.9.0 (2026-11-30): add_people reads a Membership's tracking policy from
+# the roster column employment_tracking_policy (or --employment-tracking-policy);
+# upsert_employment writes it, keeps a stored policy when the payload states
+# none, and gives a new employment when_mentioned. With the unique index of schema change 0004, a dated
+# employment is stored instead of failing.
+# 1.8.0 (2026-11-29): the canon type policy controls which kinds of output
+# enter the canonical list. No importer transform changed, so apart from
+# this stamp importers write the same rows.
+# 1.7.0 (2026-11-27): the Crossref backfill searches by title only with
+# --title-fallback and accepts a title match on similarity alone (the year
+# only ranks candidates); it follows Crossref's redirect for a DOI alias and
+# keeps the row's DOI; a row without a DOI is a candidate only with the
+# fallback; and a run with a failed row exits 1. The Crossref, Semantic
+# Scholar, DataCite, OpenAlex and attribution backfills record their attempts
+# in activity.backfill_attempts and rest rows tried within a cooldown; the
+# Semantic Scholar backfill commits per row. New command
+# people_pubs.sync.repair_title_matched_backfill.
+# 1.6.0 (2026-11-27): every writer of an authorship sets is_internal_at_ingest
+# from the person the row ends up linked to: the upsert's position-conflict
+# update follows the person it keeps, the Crossref DOI merge and the duplicate
+# merge recompute the flag of every moved row instead of copying or combining
+# stored flags, and merge_people sets it from the kept person. New command
+# people_pubs.sync.repair_internal_flags.
 # 1.5.4 (2026-11-18): every ingestion connection checks the recorded schema
 # version before any write; apart from this stamp, importers write the same rows.
 # 1.5.3 (2026-10-28): every database connection requires SCRAM
@@ -49,4 +98,4 @@ from __future__ import annotations
 # failures as retryable errors instead of completed no-payload lookups.
 # 1.1.0 (2026-07-17): new writer surface added; no importer transform
 # changed, so existing source_provenance stamps are unaffected.
-__version__ = "1.5.4"
+__version__ = "1.14.0"

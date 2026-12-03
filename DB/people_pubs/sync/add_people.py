@@ -30,10 +30,12 @@ Examples:
 
 The roster is UTF-8 text (a byte-order mark is allowed) whose first line is
 the header. An empty roster, one without an orcid column, or one that cannot
-be read as UTF-8 CSV stops the run and nothing is written. The importer's own
-messages identify people by ORCID iD and person_id and rows by number; only
---dry-run, which shows what would be written, prints names, email addresses
-and employment.
+be read as UTF-8 CSV stops the run and nothing is written. The whole roster
+is read and checked before a database connection is opened: a row with an
+unknown employment_tracking_policy refuses the whole import, and nothing is
+written. The importer's own messages identify people by ORCID iD and
+person_id and rows by number; only --dry-run, which shows what would be
+written, prints names, email addresses and employment.
 
 CSV columns:
   - orcid (required)
@@ -48,6 +50,10 @@ CSV columns:
   - employment_end_date
   - employment_is_current (true/false)
   - employment_source (default: manual)
+  - employment_tracking_policy (always|when_mentioned; also written
+    "when mentioned" or "when-mentioned", in any case). Blank states no
+    policy: a new employment gets when_mentioned and a stored one keeps its
+    own. Any other value, on any row, refuses the whole roster.
 """
 
 # people_pubs/sync/add_people.py
@@ -60,7 +66,7 @@ import io
 import logging
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, TextIO
 
 import psycopg
@@ -78,6 +84,20 @@ from people_pubs.utils.identifiers import normalize_orcid, orcid_checksum_is_val
 
 _VALID_PERSON_KINDS = {"internal", "external"}
 _STDIN = "-"
+
+# The tracking policy of a Membership, app.employments.tracking_policy: how
+# the person's publications are to enter the canonical list
+# (DB/CANON_POLICY.md).
+TRACKING_POLICIES = ("always", "when_mentioned")
+# The spellings a roster may use. Anything else refuses the whole roster
+# instead of falling back to the default, because a mistyped policy would
+# quietly change which publications count.
+_TRACKING_POLICY_SPELLINGS = {
+    "always": "always",
+    "when_mentioned": "when_mentioned",
+    "when mentioned": "when_mentioned",
+    "when-mentioned": "when_mentioned",
+}
 
 
 class RosterError(ValueError):
@@ -105,6 +125,24 @@ def _normalize_person_kind(value: Optional[str], default: str) -> str:
     if v not in _VALID_PERSON_KINDS:
         raise ValueError("Invalid person_kind; expected internal|external or blank")
     return v
+
+
+def _normalize_tracking_policy(value: Any) -> Optional[str]:
+    """The tracking policy a row states, or None when it states none.
+
+    None is not when_mentioned: upsert_employment gives a new employment the
+    default and leaves a stored employment's policy as it is. The message
+    names the column, never the value, as the importer quotes no roster.
+    """
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    policy = _TRACKING_POLICY_SPELLINGS.get(s)
+    if policy is None:
+        raise ValueError("Invalid employment_tracking_policy; expected always|when_mentioned or blank")
+    return policy
 
 
 def _parse_emails(raw: Optional[str]) -> List[str]:
@@ -153,6 +191,7 @@ def _prepare_employment(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     source_raw = _get_str(raw, "employment_source")
     is_current_raw = raw.get("employment_is_current")
     is_current = _parse_bool(is_current_raw)
+    tracking_policy = _normalize_tracking_policy(raw.get("employment_tracking_policy"))
 
     fields_present = any(
         value is not None
@@ -164,6 +203,7 @@ def _prepare_employment(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             end_date,
             source_raw,
             is_current_raw,
+            tracking_policy,
         ]
     )
     if not fields_present:
@@ -179,6 +219,7 @@ def _prepare_employment(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "end_date": end_date,
         "is_current": is_current,
         "source": source,
+        "tracking_policy": tracking_policy,
     }
 
 
@@ -219,6 +260,55 @@ def _prepare_record(raw: Dict[str, Any], default_kind: str) -> Dict[str, Any]:
         "emails": emails,
         "employment": employment,
     }
+
+
+@dataclass
+class PreflightIssue:
+    """One reason the roster cannot be imported: its row and column, never its value."""
+
+    row_number: int
+    field: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"row {self.row_number}: {self.field}: {self.message}"
+
+
+@dataclass
+class PreflightReport:
+    """What the check of the whole roster found before anything was written."""
+
+    total_rows: int = 0
+    errors: List[PreflightIssue] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+class PreflightError(RuntimeError):
+    """The roster cannot be imported as a whole; nothing was written."""
+
+    def __init__(self, report: PreflightReport) -> None:
+        self.report = report
+        super().__init__(f"{len(report.errors)} validation error(s) in {report.total_rows} row(s)")
+
+
+def preflight_records(records: Sequence[Dict[str, Any]]) -> PreflightReport:
+    """Check every row's tracking policy before a single row is written.
+
+    An unknown policy in one row refuses the whole roster, so a mistyped
+    policy cannot leave the rows before it imported and the rest not. Rows
+    are numbered from 1, as in the per-row warnings. Every other kind of
+    invalid row is left to the import, which skips it.
+    """
+    report = PreflightReport(total_rows=len(records))
+    for number, raw in enumerate(records, start=1):
+        try:
+            _normalize_tracking_policy(raw.get("employment_tracking_policy"))
+        except ValueError as exc:
+            report.errors.append(PreflightIssue(number, "employment_tracking_policy", str(exc)))
+    return report
 
 
 def _lookup_by_orcid(conn: psycopg.Connection, orcid: str) -> Optional[Dict[str, Any]]:
@@ -362,10 +452,11 @@ def _ensure_employment(
 
     if dry_run:
         logging.info(
-            "  [dry-run] would upsert employment person_id=%s org=%r start_date=%r",
+            "  [dry-run] would upsert employment person_id=%s org=%r start_date=%r tracking_policy=%r",
             person_id,
             org_name,
             employment.get("start_date"),
+            employment.get("tracking_policy"),
         )
         return
 
@@ -617,11 +708,22 @@ def run_add_people(
     dry_run: bool,
     lookup_orcid: bool,
 ) -> AddPeopleStats:
+    # The whole roster is read and checked before a connection is opened, so
+    # a bad file cannot leave a half-imported roster behind. Reading it into
+    # a list also reads a roster on standard input once; a roster is
+    # thousands of rows at most.
+    rows = list(records)
+    report = preflight_records(rows)
+    if not report.ok:
+        for issue in report.errors:
+            logging.error("  %s", issue)
+        raise PreflightError(report)
+
     stats = AddPeopleStats()
     ctx = OrcidClient() if lookup_orcid and not dry_run else None
     if ctx is None:
         with db_conn(dsn) as conn:
-            for number, raw in enumerate(records, start=1):
+            for number, raw in enumerate(rows, start=1):
                 try:
                     record = _prepare_record(raw, default_person_kind)
                 except Exception as exc:
@@ -642,7 +744,7 @@ def run_add_people(
         return stats
 
     with db_conn(dsn) as conn, ctx as oc:
-        for number, raw in enumerate(records, start=1):
+        for number, raw in enumerate(rows, start=1):
             try:
                 record = _prepare_record(raw, default_person_kind)
             except Exception as exc:
@@ -740,6 +842,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Employment source label (default: manual when employment is provided).",
     )
     ap.add_argument(
+        "--employment-tracking-policy",
+        default=None,
+        choices=TRACKING_POLICIES,
+        help=(
+            "Tracking policy of the employment: when_mentioned (a publication counts when its "
+            "metadata names the institution) or always (every publication within the employment's "
+            "dates counts). Without it a new employment gets when_mentioned and a stored one keeps "
+            "its policy. CSV column: employment_tracking_policy."
+        ),
+    )
+    ap.add_argument(
         "--update-existing",
         action="store_true",
         help="If ORCID already exists, update names/emails instead of skipping.",
@@ -798,6 +911,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     "employment_end_date": args.employment_end_date,
                     "employment_is_current": args.employment_is_current,
                     "employment_source": args.employment_source,
+                    "employment_tracking_policy": args.employment_tracking_policy,
                 }
             ]
 
@@ -811,8 +925,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 lookup_orcid=not args.no_orcid_lookup,
             )
         except RosterError as exc:
-            # Raised before the run's single commit: nothing was written.
+            # Raised before a connection is opened: nothing was written.
             raise SystemExit(f"{exc}; nothing was written") from None
+        except PreflightError as exc:
+            raise SystemExit(
+                f"add_people: refusing to import — {exc}. "
+                "Nothing was written; fix the rows listed above and rerun."
+            ) from None
 
     logging.info(
         "add_people: total=%s inserted=%s updated=%s skipped_existing=%s skipped_invalid=%s errors=%s",

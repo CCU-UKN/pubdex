@@ -153,8 +153,8 @@ transform version that wrote them until ingestion writes them again.
   between. [`releases/FLOOR`](releases/FLOOR) names the floor for upgrading
   to the version of the checkout, and each PubDex release's entry in the
   release record the floor that was in force for it. A PubDex release may
-  raise the floor; its notes then say so. For PubDex 0.2.0 the floor and
-  the preceding release are both 0.1.0.
+  raise the floor; its notes then say so. For PubDex 0.3.0 the floor is
+  0.1.0 and the preceding release 0.2.0; for 0.2.0 both were 0.1.0.
 - **What is tested.** The suite runs the upgrade from the floor and from
   the preceding PubDex release, the newest one the release record holds
   below `VERSION`. An upgrade from a release between those two rests on the
@@ -208,10 +208,11 @@ before the upgrade, restored by the operator before the older images
 run; in external mode, with the server's own means. The new PubDex
 release's notes say when an upgrade needs this.
 
-A rollback never removes a schema change. PubDex 0.2.0's schema changes
-are all backward compatible, so a rollback from 0.2.0 to 0.1.0 is an image
-rollback: in stages 9 and 11, 0.1.0, which has no schema check, serves the
-publication on the upgraded schema.
+A rollback never removes a schema change. The schema changes of PubDex
+0.2.0 and 0.3.0 are all backward compatible, so a rollback from 0.3.0 to
+0.2.0 or 0.1.0, and from 0.2.0 to 0.1.0, is an image rollback: in stage
+11, 0.2.0 and 0.1.0, which has no schema check, serve the publication on
+0.3.0's schema, and in stage 9, 0.2.0 does.
 
 ## The release record
 

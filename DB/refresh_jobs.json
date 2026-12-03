@@ -86,7 +86,9 @@
         "--source-token",
         "crossref",
         "--sleep",
-        "0.2"
+        "0.2",
+        "--attempt-cooldown-days",
+        "30"
       ],
       "dry_run_arg": "--dry-run"
     },
@@ -107,7 +109,9 @@
         "--source-token",
         "semantic",
         "--sleep",
-        "1.0"
+        "1.0",
+        "--attempt-cooldown-days",
+        "30"
       ],
       "dry_run_arg": "--dry-run"
     },
