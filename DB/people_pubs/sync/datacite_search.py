@@ -314,6 +314,7 @@ def run_datacite_search(
                         "is_preprint": bool(is_preprint) if is_preprint is not None else None,
                         "source_of_truth": sot,
                         "replace_source_of_truth": bool(rewrite_sot),
+                        "field_source": "datacite",
                     }
 
                     if no_db:

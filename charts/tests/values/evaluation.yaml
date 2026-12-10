@@ -111,7 +111,7 @@ ingress:
   hosts:
     - host: pubdex.example.org
       paths:
-        - path: /v0
+        - path: /v1
           pathType: Prefix
         - path: /readyz
           pathType: Exact

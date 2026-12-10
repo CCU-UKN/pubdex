@@ -9,7 +9,8 @@ the person they are linked to.
 linked to a person whose `app.people.person_kind` is `internal`; a row linked
 to any other person, or to no person, is external. `biblio.publications_clean`
 builds `internal_authors` from this flag, and the read service serves it from
-the snapshot `biblio.publications_canon_web`. Every writer of an authorship
+the serving snapshots; the read API's snapshots list a flagged person only
+while the roster marks the person internal. Every writer of an authorship
 sets the flag from the person the row ends up linked to, and a row keeps the
 flag it was last written with. A row therefore disagrees with its person when
 that person's `person_kind` changes afterwards, for example through
@@ -21,8 +22,8 @@ and on how many publications. It prints no names and changes nothing.
 
 With --apply it sets every disagreeing row's flag from its person and then
 refreshes the serving snapshots through `biblio.refresh_serving_snapshots()`,
-in one transaction: the flags and both snapshots change together at its
-commit, or nothing changes. The ingestion role app_writer can run it. When no
+in one transaction: the flags and every serving snapshot change together at
+its commit, or nothing changes. The ingestion role app_writer can run it. When no
 row disagrees, nothing is written and no snapshot is refreshed. A second run
 finds nothing to fix.
 
@@ -78,7 +79,7 @@ SET is_internal_at_ingest = {_EXPECTED},
 WHERE a.is_internal_at_ingest IS DISTINCT FROM {_EXPECTED}
 """
 
-# Refreshes both serving snapshots in the calling transaction, as their owner,
+# Refreshes the serving snapshots in the calling transaction, as their owner,
 # under the refresh lock (DB/init/010_ingestion_runtime_schema.sql).
 REFRESH_SQL = "SELECT biblio.refresh_serving_snapshots()"
 SNAPSHOT_SQL = "SELECT count(*) AS publications FROM biblio.publications_canon_web"
@@ -122,7 +123,7 @@ def repair(conn: psycopg.Connection) -> int:
 
 
 def refresh_snapshots(conn: psycopg.Connection) -> int:
-    """Refresh both serving snapshots; the caller commits.
+    """Refresh the serving snapshots; the caller commits.
 
     Returns the number of publications the refreshed canonical snapshot holds.
     """

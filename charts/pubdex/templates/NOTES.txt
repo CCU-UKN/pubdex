@@ -43,7 +43,7 @@ Reach the read service from this machine, through a port forward bound to
 
   kubectl --namespace {{ $ns }} port-forward service/{{ $api }} 8000:{{ .Values.api.service.port | int64 }}
   curl http://127.0.0.1:8000/readyz
-  curl http://127.0.0.1:8000/v0/publications
+  curl 'http://127.0.0.1:8000/v1/publications?limit=5'
 
 WARNING: the read service has no authentication and no TLS. Every pod that
 can reach Service {{ $api }} can read everything it serves. Exposing
@@ -88,7 +88,7 @@ the ingress controller's pods: add their namespace there
 {{- if .Values.demo.enabled }}
 
 The demonstration Job {{ include "pubdex.demoName" . }} has written SYNTHETIC records into this
-release's database: GET /v0/publications serves the DOI
+release's database: GET /v1/publications serves the DOI
 10.5555/pubdex-fixture-001. Keep this release for trying PubDex out only, and
 uninstall it together with its database volume afterwards.
 {{- end }}

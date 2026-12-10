@@ -7,7 +7,10 @@
   carries the same policy into every Python process a test starts, through
   tests/subprocess_guard/. A test during which anything was refused fails,
   even when the code under test caught the exception, and a refusal outside
-  a test body -- during collection or in a fixture -- fails the run.
+  a test body -- during collection or in a fixture -- fails the run. A
+  loopback service is reachable only while the test that started it allows
+  it (network_guard.serving_locally): an allowance in the caller's
+  environment is removed here.
 - The skip policy (tests/expected_skips.py) fails a run that contains a skip
   it does not name.
 """
@@ -26,6 +29,7 @@ _SUBPROCESS_GUARD = Path(__file__).resolve().parent / "subprocess_guard"
 _REFUSAL_LOG_DIR = tempfile.mkdtemp(prefix="pubdex-network-guard-")
 
 os.environ[network_guard.LOG_VARIABLE] = os.path.join(_REFUSAL_LOG_DIR, "refusals.log")
+os.environ.pop(network_guard.LOCAL_SERVICES_VARIABLE, None)
 _POLICY = network_guard.install(network_guard.endpoints_from_environment())
 os.environ[network_guard.POLICY_VARIABLE] = _POLICY.to_environment()
 os.environ["PYTHONPATH"] = os.pathsep.join(

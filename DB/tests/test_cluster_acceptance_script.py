@@ -1677,6 +1677,71 @@ def test_b1s_not_ready_answer_is_checked(tmp_path: Path, ready: dict, publicatio
     assert proc.stdout == (BEHIND + "\n" if status == 0 else "")
 
 
+def test_b1s_pod_is_asked_for_the_list_its_own_api_version_serves() -> None:
+    step = _step(23)
+    assert 'b1_path="$(publications_path "$B1_VERSION")"' in step
+    assert _at(step, 'b1_path="$(publications_path "$B1_VERSION")"') \
+        < _at(step, '[ "$(http "$b1_path" "$WORK/publications-b1.json")" = 503 ]')
+
+
+# The images each revision runs, by check_revision, and the PubDex version
+# whose read API those images serve.
+VERSION_OF_IMAGES = {"$BASE_APP_REF": "$PRECEDING", "$APP_TAG": "$CHECKOUT_VERSION", "$A_APP": "$A_VERSION",
+                     "$B1_APP": "$B1_VERSION"}
+
+
+def test_each_read_back_asks_the_read_api_of_the_release_whose_images_run() -> None:
+    calls = 0
+    images = None
+    for line in _script().splitlines():
+        revision = re.match(r'^check_revision "[^"]*" ("\$[A-Z0-9_]+")', line)
+        if revision:
+            images = revision.group(1).strip('"')
+        read_back = re.match(r'^read_back "([^"]*)"(?: "([^"]*)")?$', line)
+        if read_back:
+            calls += 1
+            assert images is not None, read_back.group(1)
+            assert read_back.group(2) == VERSION_OF_IMAGES[images], (read_back.group(1), images)
+    assert calls == 19
+    function = _script()[_script().index("\nread_back() {"):]
+    function = function[:function.index("\n}\n")]
+    assert 'path="$(publications_path "$2")"' in function
+    assert _at(function, 'path="$(publications_path "$2")"') < _at(function, '[ "$(http "$path" "$WORK/publications.json")" = 200 ]') \
+        < _at(function, 'publication_check "$WORK/publications.json" "$path"')
+
+
+V1_DEMO_ITEM = {
+    "id": 7, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+    "venue": "Journal of Synthetic Metadata", "internal_authors": [{"person_id": 2, "display_name": "Ada Example"}],
+    "sources": [{"source": family, "fetched_at": "2026-12-08T10:00:00+00:00", "transform_version": "people_pubs/1.14.0"}
+                for family in ("crossref", "orcid")],
+    "field_provenance": {"title": None, "year": None, "venue": None},
+}
+
+
+@pytest.mark.parametrize("item, path, accepted", [
+    (DEMO_ROW, "/v0/publications", True),
+    (V1_DEMO_ITEM, "/v1/publications", True),
+    (dict(V1_DEMO_ITEM, field_provenance={field: {"source": "crossref"} for field in ("title", "year", "venue")}),
+     "/v1/publications", True),
+    (V1_DEMO_ITEM, "/v0/publications", False),
+    (DEMO_ROW, "/v1/publications", False),
+    (dict(DEMO_ROW, internal_authors=""), "/v0/publications", False),
+    (dict(V1_DEMO_ITEM, internal_authors=[]), "/v1/publications", False),
+    (dict(V1_DEMO_ITEM, sources=V1_DEMO_ITEM["sources"][1:]), "/v1/publications", False),
+    (dict(V1_DEMO_ITEM, title="Another title"), "/v1/publications", False),
+], ids=["v0", "v1-sources-unknown", "v1-sources-known", "v1-item-at-v0", "v0-item-at-v1", "v0-no-author",
+        "v1-no-author", "v1-one-source", "v1-another-title"])
+def test_the_publication_is_checked_as_each_api_version_serves_it(tmp_path: Path, item: dict, path: str,
+                                                                  accepted: bool) -> None:
+    page = tmp_path / "publications.json"
+    page.write_text(json.dumps({"items": [item], "limit": 25, "next_after": None}), encoding="utf-8")
+    script = _script()
+    proc = _run_python(_heredoc(script, "\npublication_check() {"), str(page), DEMO_DOI, path)
+    assert (proc.returncode == 0) == accepted, proc.stderr
+    assert proc.stdout == ("7\n" if accepted else "")
+
+
 @pytest.mark.parametrize("log, warned", [
     ('level=WARN msg="upgrade failed" name=pubdex error="resource Deployment/pubdex-external/pubdex-api not ready"\n'
      "Error: UPGRADE FAILED: resource Deployment/pubdex-external/pubdex-api not ready\n", False),

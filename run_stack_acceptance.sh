@@ -46,12 +46,16 @@
 #      the internal network below. The binding is configuration: no check
 #      connects from another host, and whether other hosts are refused rests
 #      on the Engine (DB/lib/docker_versions.sh) and the host's firewall;
-#   4. queries the read service over HTTP: liveness, readiness, an empty list;
+#   4. queries the read service over HTTP: liveness, readiness, an empty
+#      list of publications (GET /v1/publications);
 #   5. runs the synthetic demonstration inside the stack as app_writer
 #      (`docker compose run --rm demo`: the bundled roster, ORCID and
 #      Crossref payloads, an attribution rule and the snapshot refresh), then
-#      reads its publication over HTTP as app_readonly, field by field, and
-#      its cumulative provenance in the database;
+#      reads over HTTP as app_readonly its publication, field by field with
+#      its internal author, its sources and each field's source, the roster's
+#      internal people, the publication's internal author by id and the
+#      source coverage, and the publication's cumulative provenance in the
+#      database;
 #   6. stops PostgreSQL and starts it again: readiness fails, liveness holds,
 #      and readiness recovers without a restart of the read service;
 #   7. recreates every container on the same volumes, then removes the
@@ -494,8 +498,11 @@ writer_identity() {  # what an ingestion container connects as
     'import people_pubs.config, psycopg; print(*psycopg.connect().execute("SELECT current_user, session_user").fetchone())'
 }
 
-publication_check() {  # publication_check <page file>: the demonstration's item, or a failure
-  isolated "$PY" -I - "$1" "$DEMO_DOI" <<'PY'
+# publication_check <page file>: the demonstration's item of a page of
+# GET /v1/publications, or a failure; prints its id, its internal author's
+# person id and its source families.
+publication_check() {
+  isolated "$PY" -I - "$1" "$DEMO_DOI" "people_pubs/$image_transform" <<'PY'
 import json, sys
 page = json.load(open(sys.argv[1], encoding="utf-8"))
 items = [item for item in page["items"] if item["doi"] == sys.argv[2]]
@@ -505,13 +512,40 @@ expected = {
     "title": "Synthetic Collective Behaviour Paper",
     "year": 2024,
     "venue": "Journal of Synthetic Metadata",
-    "internal_authors": "Ada Example",
 }
-assert list(item) == ["pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors"], list(item)
+assert list(item) == ["id", "doi", "title", "year", "venue", "internal_authors", "sources", "field_provenance"], list(item)
 assert {key: item[key] for key in expected} == expected, item
-assert set(item["source_of_truth"].split("+")) == {"crossref", "orcid"}, item["source_of_truth"]
-assert isinstance(item["pub_id"], int) and page["next_after"] is None, page
-print(item["pub_id"], item["source_of_truth"])
+assert len(item["internal_authors"]) == 1, item["internal_authors"]
+author = item["internal_authors"][0]
+assert author["display_name"] == "Ada Example" and isinstance(author["person_id"], int), author
+families = [source["source"] for source in item["sources"]]
+assert families == ["crossref", "orcid"], item["sources"]
+assert all(source["transform_version"] == sys.argv[3] and source["fetched_at"] for source in item["sources"]), item["sources"]
+# The Crossref payload, ingested after the ORCID one, supplied all three fields.
+assert item["field_provenance"] == {field: {"source": "crossref"} for field in ("title", "year", "venue")}, item
+assert isinstance(item["id"], int) and page["next_after"] is None, page
+print(item["id"], author["person_id"], "+".join(families))
+PY
+}
+
+# people_check <people page> <person> <coverage> <person id>: the roster's
+# internal people, the demonstration's internal author by id and the source
+# coverage of its one publication, or a failure; prints the people's names.
+people_check() {
+  isolated "$PY" -I - "$@" <<'PY'
+import json, sys
+people, person, coverage = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:4])
+assert person == {"id": int(sys.argv[4]), "display_name": "Ada Example", "orcid": "0000-0000-0000-0001"}, person
+names = sorted(item["display_name"] for item in people["items"])
+assert names == ["Ada Example", "Josiah Carberry"] and person in people["items"], people
+assert people["next_after"] is None, people
+assert coverage == {
+    "publications": 1,
+    "single_source_publications": 0,
+    "by_source": [{"source": "crossref", "publications": 1}, {"source": "orcid", "publications": 1}],
+    "by_number_of_sources": [{"sources": 2, "publications": 1}],
+}, coverage
+print(", ".join(names))
 PY
 }
 
@@ -1008,9 +1042,9 @@ ok "PostgreSQL and the ingestion containers are on internal networks only, with 
 echo "[4/8] Querying the read service..."
 [ "$(http /livez "$WORK/livez.json")" = 200 ] && [ "$(cat "$WORK/livez.json")" = '{"status":"alive"}' ] || fail "GET /livez"
 [ "$(http /readyz "$WORK/readyz.json")" = 200 ] && [ "$(cat "$WORK/readyz.json")" = '{"status":"ready"}' ] || fail "GET /readyz"
-[ "$(http /v0/publications "$WORK/empty.json")" = 200 ] \
-  && [ "$(cat "$WORK/empty.json")" = '{"items":[],"limit":25,"next_after":null}' ] || fail "GET /v0/publications on a new installation"
-ok "GET /livez 200, GET /readyz 200, GET /v0/publications 200 with an empty page"
+[ "$(http /v1/publications "$WORK/empty.json")" = 200 ] \
+  && [ "$(cat "$WORK/empty.json")" = '{"items":[],"limit":25,"next_after":null}' ] || fail "GET /v1/publications on a new installation"
+ok "GET /livez 200, GET /readyz 200, GET /v1/publications 200 with an empty page"
 
 # --- 5. ingestion inside the stack, then the publication over HTTP ----------------------------
 
@@ -1024,11 +1058,16 @@ grep -q "fixture stage orcid: processed=1 inserted=1" "$WORK/demo.log" \
   && grep -q "snapshots refreshed together: 1 canonical publications" "$WORK/demo.log" \
   || fail "the demonstration did not ingest both payloads and refresh the snapshots"
 ok "the roster, the ORCID and Crossref payloads and the attribution rule were ingested as app_writer, and the snapshots refreshed"
-[ "$(http '/v0/publications?limit=100' "$WORK/publications.json")" = 200 ] || fail "GET /v0/publications after the demonstration"
+[ "$(http '/v1/publications?limit=100' "$WORK/publications.json")" = 200 ] || fail "GET /v1/publications after the demonstration"
 demo_item="$(publication_check "$WORK/publications.json" 2> "$WORK/publication-check.err")" \
   || { cat "$WORK/publication-check.err" >&2; fail "the read service does not serve the demonstration publication as expected"; }
-DEMO_PUB_ID="${demo_item%% *}"
-ok "GET /v0/publications serves $DEMO_DOI with the expected fields (pub_id $DEMO_PUB_ID, ${demo_item#* })"
+read -r DEMO_PUB_ID DEMO_PERSON_ID demo_families <<<"$demo_item"
+ok "GET /v1/publications serves $DEMO_DOI with the expected fields (id $DEMO_PUB_ID, internal author Ada Example, person $DEMO_PERSON_ID, sources $demo_families stamped people_pubs/$image_transform, title, year and venue from crossref)"
+[ "$(http '/v1/people?limit=100' "$WORK/people.json")" = 200 ] && [ "$(http "/v1/people/$DEMO_PERSON_ID" "$WORK/person.json")" = 200 ] \
+  && [ "$(http /v1/coverage "$WORK/coverage.json")" = 200 ] || fail "GET /v1/people, /v1/people/$DEMO_PERSON_ID or /v1/coverage after the demonstration"
+people="$(people_check "$WORK/people.json" "$WORK/person.json" "$WORK/coverage.json" "$DEMO_PERSON_ID" 2> "$WORK/people-check.err")" \
+  || { cat "$WORK/people-check.err" >&2; fail "the read service does not serve the roster's internal people or the coverage as expected"; }
+ok "GET /v1/people serves the roster's internal people ($people), /v1/people/$DEMO_PERSON_ID Ada Example with the ORCID iD of the roster, /v1/coverage one publication from crossref and orcid"
 provenance="$(as_readonly "SELECT source_of_truth || ' ' || (SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(source_provenance) AS k)
   || ' ' || (source_provenance->'orcid'->>'transform_version') || ' ' || (source_provenance->'crossref'->>'transform_version')
   FROM biblio.publications WHERE doi = '$DEMO_DOI'" 2> "$WORK/provenance.err")" \
@@ -1086,12 +1125,12 @@ restart_checks() {  # restart_checks <log name>: a restart, not a bootstrap, wit
   [ "$(schema_record 2>/dev/null)" = "$RECORD" ] || fail "the record of schema changes changed"
   read_port
   wait_until 60 ready || fail "GET /readyz after the restart"
-  [ "$(http '/v0/publications?limit=100' "$WORK/publications-again.json")" = 200 ] || fail "GET /v0/publications after the restart"
+  [ "$(http '/v1/publications?limit=100' "$WORK/publications-again.json")" = 200 ] || fail "GET /v1/publications after the restart"
   [ "$(publication_check "$WORK/publications-again.json" 2>/dev/null)" = "$demo_item" ] || fail "the restarted stack serves other records"
   [ "$(writer_identity 2> "$WORK/writer-${1%.log}.err")" = "app_writer app_writer" ] || fail "app_writer cannot log in after the restart"
 }
 restart_checks postgres-recreated.log
-ok "every container recreated on the same volumes: no initialisation, a schema upgrade with nothing to do, the same publication (pub_id $DEMO_PUB_ID) served as app_readonly, app_writer logs in"
+ok "every container recreated on the same volumes: no initialisation, a schema upgrade with nothing to do, the same publication (id $DEMO_PUB_ID) served as app_readonly, app_writer logs in"
 compose logs --no-color > "$WORK/all-before-down.log" 2>&1 || fail "cannot save the containers' logs before docker compose down"
 compose down --timeout 60 > "$WORK/down.log" 2>&1 || fail "docker compose down failed"
 left="$(docker ps -aq --filter "label=$PROJECT_LABEL=$PROJECT")" || fail "cannot list the project's containers after docker compose down"

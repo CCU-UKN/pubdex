@@ -48,7 +48,7 @@ from people_pubs.db.people import (
     name_similarity_score,
     upsert_person_name_alias,
 )
-from people_pubs.db.publications import merge_raw_json
+from people_pubs.db.publications import PROVENANCE_FIELDS, merge_raw_json
 from people_pubs.services.crossref_client import normalize_doi
 from people_pubs.utils.identifiers import normalize_orcid
 from people_pubs.sync.crossref_backfill import (
@@ -523,6 +523,10 @@ def backfill_one(
                 raw_json_patch=raw_patch,
                 is_preprint=updates["is_preprint"],
                 dry_run=dry_run,
+                # Every value written is OpenAlex's: a field a more trusted
+                # source holds is left alone (_openalex_update_fields).
+                source="openalex",
+                supplied_fields=PROVENANCE_FIELDS,
             )
             stats.updated += 1
             stats.merged += 1
@@ -573,6 +577,8 @@ def backfill_one(
         raw_json_patch=raw_patch,
         is_preprint=updates["is_preprint"],
         dry_run=dry_run,
+        source="openalex",
+        supplied_fields=PROVENANCE_FIELDS,
     )
     stats.updated += 1
     _record_pub_changes(

@@ -402,6 +402,7 @@ def run_dblp_search_people(
                                     "is_preprint": bool(is_preprint),
                                     "source_of_truth": sot,
                                     "replace_source_of_truth": bool(rewrite_sot),
+                                    "field_source": "dblp",
                                 }
 
                                 if no_db:
@@ -570,6 +571,7 @@ def run_dblp_search_people(
                                         "is_preprint": bool(is_preprint),
                                         "source_of_truth": sot,
                                         "replace_source_of_truth": bool(rewrite_sot),
+                                        "field_source": "dblp",
                                     }
 
                                     if no_db:

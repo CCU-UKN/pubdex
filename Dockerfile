@@ -55,7 +55,7 @@
 # scripts refuse to install if they find any other (--network-isolation
 # required).
 
-ARG PYTHON_BASE=python:3.11.18-slim-trixie@sha256:82209229d3fda30d71e603ec95bb4bea0476635ba6df3df2e32284e036654f51
+ARG PYTHON_BASE=python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 FROM scratch AS build-files
 COPY DB/requirements-pip.txt DB/requirements-build.txt DB/requirements.txt \
@@ -230,5 +230,5 @@ LABEL org.opencontainers.image.title="PubDex" \
       org.opencontainers.image.created="${PEOPLE_PUBS_CREATED}" \
       org.opencontainers.image.source="${PEOPLE_PUBS_SOURCE}" \
       org.opencontainers.image.base.name="docker.io/library/python:3.11.18-slim-trixie" \
-      org.opencontainers.image.base.digest="sha256:82209229d3fda30d71e603ec95bb4bea0476635ba6df3df2e32284e036654f51" \
+      org.opencontainers.image.base.digest="sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34" \
       pubdex.transform-version="${PEOPLE_PUBS_TRANSFORM_VERSION}"

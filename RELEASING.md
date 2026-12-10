@@ -28,7 +28,7 @@ stage of the suite, or only at a real PubDex release.
   [4. The suite](#4-the-suite), [5. The tag](#5-the-tag),
   [6. Build and verify at the tag](#6-build-and-verify-at-the-tag),
   [7. Publish](#7-publish), [8. The release page](#8-the-release-page),
-  [9. The record commit](#9-the-record-commit)
+  [9. The record](#9-the-record)
 - [What ran these commands](#what-ran-these-commands)
 
 ## What a PubDex release is
@@ -196,7 +196,7 @@ release*; and in [`KUBERNETES.md`](KUBERNETES.md), *Appendix: what ran
 these commands*, including its table. Keep the table's evidence tied to
 what actually ran: changing a version in prose does not test that upgrade.
 Published-image instructions keep naming the latest published PubDex
-release until the record commit (step 9).
+release until the record (step 9) is merged.
 
 **Which number.** Until 1.0.0:
 
@@ -233,7 +233,7 @@ python3 DB/check_version_guard.py                # VERSION and what the tree shi
 
 Each PubDex release has one section in [`CHANGELOG.md`](CHANGELOG.md),
 headed `## PubDex <version>`; the date of publication follows on the same
-line in the record commit (`## PubDex <version> — published <date>`). Its
+line with the record (step 9: `## PubDex <version> — published <date>`). Its
 first three subsections are always these, in this order, and where nothing
 changed the whole text of one is `None.`:
 
@@ -295,25 +295,35 @@ next release).
 
 ### 4. The suite
 
-The release commit is the commit on the main branch that the PubDex
-release is made from: its tree has passed the complete suite locally, and
-public CI on it, for the pull request and for the push to the main branch.
-Locally, from a checkout of it:
+The ***release commit*** is the commit on the main branch that the PubDex
+release is made from. It is tested through one pull request, whose CI
+run, the complete suite, is the test of its tree. Once that run passes,
+the same commit reaches `main` as a fast-forward push; a merge that makes
+a new commit is not this procedure. The run of that push on `main`
+repeats the tested tree and is not waited for. Locally, before the work branch is pushed, run the quick gates:
 
 ```bash
 ./setup_venv.sh                  # .venv, when there is none or a lock changed
-./setup_cluster_tools.sh         # the pinned helm, kubectl and kind
-./release.sh setup               # the pinned SBOM tool, once per machine
 ```
 
 ```bash
-./run_ci_suite.sh --base <previous commit> --head <commit>
+./run_checks.sh                  # stage 1
 ```
 
-With the preceding release's commit as base, the transform-version guard
-and the secrets check cover every commit of the PubDex release. Stage 10
-rehearses the build and verification of step 6 with a test release of the
-checkout; nothing in the suite publishes.
+```bash
+python3 check_secrets_and_local_config.py
+```
+
+and the single stages the change touches, each through its own script
+([`DB/TESTING_STRATEGY.md`](DB/TESTING_STRATEGY.md) names them; stages 8
+to 10 need `./setup_cluster_tools.sh` first, and stage 10 `./release.sh
+setup`). Do not run `./run_ci_suite.sh` as a gate on a tree the pull
+request's run will test. Depending on the forge, that run checks a test
+merge of the pull request into `main`, as GitHub's does, or the pull
+request's head commit: record the commit it names, and that its tree
+equals the release commit's tree. Stage 10 rehearses the build and
+verification of step 6 with a test release of the checkout; nothing in the
+suite publishes.
 
 ### 5. The tag
 
@@ -472,13 +482,12 @@ step 9 commits. `IMAGES`, which names the build machine's images, is not a
 required download. File verification needs only Python, without image tools
 or registry credentials.
 
-### 9. The record commit
+### 9. The record
 
-The record commit follows the release commit on the main branch. It adds
-the PubDex release to the release record and points the guides at the
-published images, and touches no shipped file, so `VERSION` stays and the
-version guard passes: it now compares what the tree ships with the release
-commit.
+The record of a published PubDex release goes into the **next** pull
+request, in the commit of that branch's own changes; there is no commit of
+the record's own. Until that pull request is merged, the guides name the
+previous published release. In the next work branch:
 
 ```bash
 mkdir releases/<version>
@@ -491,11 +500,13 @@ Then write `releases/<version>/release.json`, with the fields
 [`releases/README.md`](releases/README.md) lists: `version`; `commit`, the
 release commit; `tag`, `v<version>`; `published`, the date of step 7;
 `platform`, `linux/amd64`; `images`, the two references of `DIGESTS`;
-`schema_changes`, every file of `DB/schema/` with its number, its name and
-the SHA-256 above; `transform_version`, `people_pubs.__version__`; `floor`,
-the content of `releases/FLOOR`; and `chart`, with `version` `<version>`,
-`commit` the release commit and `package` `pubdex-<version>.tgz`. Then, in
-the same commit:
+`schema_changes`, every file of `DB/schema/` at the release commit with its
+number, its name and the SHA-256 above; `transform_version`,
+`people_pubs.__version__` at the release commit; `floor`, the content of
+`releases/FLOOR`; and `chart`, with `version` `<version>`, `commit` the
+release commit and `package` `pubdex-<version>.tgz`. Take the SHA-256 sums
+before the branch changes a schema file, or from a checkout of the release
+commit. Then, in the same commit:
 
 - the publication date on the section's heading in `CHANGELOG.md`;
 - [`DEPLOYMENT.md`](DEPLOYMENT.md), *The short path*: the published
@@ -510,6 +521,12 @@ the same commit:
   version;
 - this page, *What ran these commands*: the evidence for the published
   images checked in step 7 and the checks after the build in step 6.
+
+That commit may also move `VERSION` to the next version and change shipped
+files (step 1): the version guard compares the tree with a published
+release only while `VERSION` names one, and the release-note check compares
+the next version's section with the record of this one, its preceding
+release.
 
 Search these guides and [`VERSIONING.md`](VERSIONING.md) for the old
 published version, its source commit and `@sha256:` to catch other
@@ -529,16 +546,18 @@ python3 DB/release_record.py entry <version>
 ./run_checks.sh
 ```
 
-From the record commit on, the suite finds the PubDex release in the
-release record: the version guard compares with its commit, and the next
-`VERSION` (step 1) moves with the first commit that changes a shipped file.
+From that commit on, the suite finds the PubDex release in the release
+record: `DB/release_record.py preceding` and the release-note check take
+it as the preceding release of the next version, and while `VERSION` still
+names it, the version guard compares what the tree ships with its commit.
+The pull request's run is the test of that commit, as in step 4.
 
 ## What ran these commands
 
 Each row names a block of commands above and says what runs it: a stage of
-`./run_ci_suite.sh`, with the step for stage 10; the suite itself; nothing
-in the suite, for the suite's own prerequisites; or only a real PubDex
-release, and then what covers it instead. Stage 10's steps are those of
+`./run_ci_suite.sh`, with the step for stage 10; nothing in the suite, for
+the suite's own prerequisites; or only a real PubDex release, and then what
+covers it instead. Stage 10's steps are those of
 [`DB/TESTING_STRATEGY.md`](DB/TESTING_STRATEGY.md), *The rehearsal of a
 PubDex release*; stage 1 is `./run_checks.sh`. A test in stage 1 keeps this
 table in agreement with the blocks above and with stage 10.
@@ -548,7 +567,8 @@ table in agreement with the blocks above and with stage 10.
 | `python3 DB/release_record.py preceding` | stage 1 | `run_checks.sh` runs the version guard; [`DB/tests/test_release_record.py`](DB/tests/test_release_record.py) runs the reader on the committed record and its commands, `preceding` among them, on fixture records |
 | `.venv/bin/python DB/check_release_notes.py` | stage 1 | `run_checks.sh` runs it; [`DB/tests/test_release_notes.py`](DB/tests/test_release_notes.py) runs it on fixture trees for every rule |
 | `./setup_venv.sh` | not run by the suite | the suite's prerequisites: it stops before stage 1, naming the command, when one is missing |
-| `./run_ci_suite.sh --base` | the suite | the complete suite, as public CI runs it |
+| `./run_checks.sh` | stage 1 | the first quick gate; the pull request's CI run is the complete suite, `./run_ci_suite.sh` with the pull request's range |
+| `python3 check_secrets_and_local_config.py` | stage 2 | `run_ci_suite.sh` runs it as stage 2, with the commit range as well; stage 1 skips it |
 | `git tag --annotate` | release only | [`DB/tests/test_release_script.py`](DB/tests/test_release_script.py), in stage 1, shows a PubDex release refused, with a stubbed `git`, without its annotated tag, with a lightweight tag or one at another commit, and with a tag moved after the build |
 | `git clone --branch` | release only | a fresh clone at the tag; stage 10 builds from the checkout as it is |
 | `./release.sh build --source` | stage 10, step 2 | as test release A, with `--test` and `--out`, without `--source`, from the checkout as it is; test releases use the cache; the refusals only a PubDex release meets, and its build without the cache, are tested with stubs in stage 1 ([`DB/tests/test_release_script.py`](DB/tests/test_release_script.py)) |
@@ -558,5 +578,5 @@ table in agreement with the blocks above and with stage 10.
 | `./release.sh publish` | release only | [`DB/tests/test_release_script.py`](DB/tests/test_release_script.py), in stage 1, runs `publish` against a stubbed `docker` and registry: every refusal, the PostgreSQL image pushed first, `DIGESTS`, a failed push and a completion-record write failure with cleanup and a retry without pushes; a second `publish` that completes an interrupted publication, and its refusals of a version the registry holds as another image or as one whose digest the verified image does not record; stage 10, step 6, shows that the rehearsal published nothing |
 | `DOCKER_CONFIG="$(mktemp -d)" ./run_stack_acceptance.sh` | release only | ran in this form for the published 0.3.0 and 0.2.0 images, each after `docker image rm` of every tag of both ([`CHANGELOG.md`](CHANGELOG.md), PubDex 0.3.0, *Publication*; [`TASK_2C.md`](TASK_2C.md), *Public CI and the published PubDex release*), and for the published 0.1.0 images ([`TASK_2A.md`](TASK_2A.md), *Published-image evidence*) |
 | `DB/verify_release.py files` | stage 1 | [`DB/tests/test_verify_release.py`](DB/tests/test_verify_release.py) runs the checker on complete synthetic downloads, missing files and corrupt content, with `IMAGES` absent; nothing in the suite downloads from a release page |
-| `mkdir releases/<version>` | release only | the record commit's files |
+| `mkdir releases/<version>` | release only | the record's files, in the next pull request's commit |
 | `python3 DB/release_record.py entry` | stage 1 | [`DB/tests/test_release_record.py`](DB/tests/test_release_record.py) checks every committed entry with the reader; `run_checks.sh` is stage 1 |

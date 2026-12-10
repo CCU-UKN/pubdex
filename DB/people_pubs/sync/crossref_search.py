@@ -567,6 +567,7 @@ def run_crossref_search(
                             "is_preprint": bool(is_preprint),
                             "source_of_truth": sot,
                             "replace_source_of_truth": bool(rewrite_sot),
+                            "field_source": "crossref",
                         }
 
                         if no_db:

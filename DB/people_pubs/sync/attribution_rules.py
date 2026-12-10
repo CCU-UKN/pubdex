@@ -63,17 +63,18 @@ Transaction boundaries and coordination:
   commands serialise the same way. If either step fails, both roll back. On
   the rare deadlock with a writer that already held row locks the command
   retries the transaction a few times.
-- Transaction 2 — the snapshot refresh. `publication_dedup_map_web` and
-  `publications_canon_web` are refreshed inside ONE transaction, under the
-  same advisory lock as DB/refresh_publications_canon_web.sh, so readers
-  switch from the old pair to the new pair atomically. It is a separate
+- Transaction 2 — the snapshot refresh. The serving snapshots
+  (`publication_dedup_map_web`, `publications_canon_web` and the read API's)
+  are refreshed inside ONE transaction, under the same advisory lock as
+  DB/refresh_publications_canon_web.sh, so readers switch from the old
+  snapshots to the new ones atomically. It is a separate
   transaction so the attribution lock is not held for the seconds a snapshot
   rebuild takes on a large database. The refresh runs through
   `biblio.refresh_serving_snapshots()`, which executes as the snapshots'
   owner, so the ingestion role app_writer can run every step of this
   command; a database that predates the function needs the runtime patch
   DB/init/010_ingestion_runtime_schema.sql re-applied.
-- If the refresh fails, both snapshots keep their previous state and the
+- If the refresh fails, every snapshot keeps its previous state and the
   committed rules and flags are consistent; only the served snapshots are
   stale. Re-run `recompute --refresh-only`, or
   `DB/refresh_publications_canon_web.sh`, until it succeeds. A refresh is
@@ -133,7 +134,7 @@ TRANSACTION_ATTEMPTS = 3
 LOCK_SQL = "SELECT biblio.institution_attribution_lock(true)"
 RECOMPUTE_SQL = "SELECT biblio.recompute_institution_attribution() AS changed"
 
-# Refreshes both snapshots in the calling transaction, under the lock shared
+# Refreshes the serving snapshots in the calling transaction, under the lock shared
 # with DB/refresh_publications_canon_web.sh, as their owner (DB/init/010_...sql).
 REFRESH_SQL = "SELECT biblio.refresh_serving_snapshots()"
 
@@ -317,11 +318,11 @@ def _change_rules_and_recompute(
 
 
 def _refresh_snapshots(dsn: Optional[str]) -> None:
-    """Transaction 2: refresh both snapshots atomically, map and canon.
+    """Transaction 2: refresh the serving snapshots atomically.
 
     biblio.refresh_serving_snapshots() takes the same advisory lock as
     DB/refresh_publications_canon_web.sh, so the two never overlap. A failure
-    rolls the whole transaction back: both snapshots keep their previous
+    rolls the whole transaction back: every snapshot keeps its previous
     state, the committed rules and flags stay consistent, and the refresh can
     simply be retried.
     """
@@ -329,7 +330,7 @@ def _refresh_snapshots(dsn: Optional[str]) -> None:
         conn.autocommit = False
         try:
             with conn.cursor(row_factory=dict_row) as cur:
-                LOGGER.info("refreshing biblio.publication_dedup_map_web and biblio.publications_canon_web")
+                LOGGER.info("refreshing the serving snapshots through biblio.refresh_serving_snapshots()")
                 cur.execute(REFRESH_SQL)
                 cur.execute(
                     "SELECT count(*) AS publications, max(snapshot_refreshed_at) AS refreshed_at "
@@ -340,7 +341,7 @@ def _refresh_snapshots(dsn: Optional[str]) -> None:
         except Exception:
             conn.rollback()
             LOGGER.error(
-                "snapshot refresh failed and was rolled back: both snapshots keep their "
+                "snapshot refresh failed and was rolled back: every snapshot keeps its "
                 "previous state; rules and flags are committed and consistent. Retry with "
                 "`attribution_rules recompute --refresh-only` or "
                 "DB/refresh_publications_canon_web.sh."

@@ -44,7 +44,10 @@ suite as one forge-portable command that public CI runs from a clean checkout.
 [`TASK_2A.md`](TASK_2A.md) records the container image and the Compose
 deployment, and [`TASK_2B.md`](TASK_2B.md) the Helm chart and its tests on a
 disposable cluster. [`TASK_2C.md`](TASK_2C.md) records release automation,
-the schema upgrade and upgrade and rollback tests between PubDex releases.
+the schema upgrade and upgrade and rollback tests between PubDex releases,
+and [`TASK_3A.md`](TASK_3A.md) the versioned read API with field
+provenance, source coverage, its machine-readable description and example
+clients.
 
 Later funded results will be introduced in their own commits and recorded in
 [`CHANGELOG.md`](CHANGELOG.md) against the task they deliver and the way it
@@ -70,15 +73,16 @@ NLnet project number: 2026-02-585.
 | Path | What it is |
 |---|---|
 | [`DB/`](DB/) | The database and the application: the PostgreSQL schema ([`DB/init/`](DB/init/)), the development and walkthrough setup ([`DB/compose.yaml`](DB/compose.yaml)), the `people_pubs` Python package, its tests, and the operator scripts |
-| [`DB/people_pubs/api/`](DB/people_pubs/api/) | The read service, `python -m people_pubs.api`: a preliminary, read-only HTTP endpoint for the canonical publication list, with liveness and readiness checks ([`DB/README.md`](DB/README.md), section 11) |
+| [`DB/people_pubs/api/`](DB/people_pubs/api/) | The read service, `python -m people_pubs.api`: version 1 of the read-only HTTP API — canonical publications with field provenance and their sources, internal people, source coverage — with liveness and readiness checks, and its OpenAPI document, [`openapi.json`](DB/people_pubs/api/openapi.json) ([`DB/README.md`](DB/README.md), section 11, for its settings) |
+| [`API.md`](API.md), [`examples/`](examples/) | For clients of the read API: every endpoint, paging, filters, errors, field provenance and source coverage; two example clients, one for curl and one for Python's standard library |
 | [`compose.yaml`](compose.yaml), [`DEPLOYMENT.md`](DEPLOYMENT.md) | The canonical way to run PubDex: PostgreSQL, the read service and the ingestion commands as one Compose project, started with one command, on portable defaults; [`compose.postgres-port.yaml`](compose.postgres-port.yaml) publishes the database on request |
-| [`Dockerfile`](Dockerfile), [`build_image.sh`](build_image.sh), [`VERSION`](VERSION) | The application image — the ingestion commands and a preliminary read service with liveness, readiness and one paged list endpoint (the foundation of the versioned read API of task 3a, not that API), run by an unprivileged user, with the schema bootstrap and the Compose files — its build with version and source labels, and the release version; [`.dockerignore`](.dockerignore) limits the build context to an allowlist |
+| [`Dockerfile`](Dockerfile), [`build_image.sh`](build_image.sh), [`VERSION`](VERSION) | The application image — the ingestion commands and the read service, run by an unprivileged user, with the schema bootstrap and the Compose files — its build with version and source labels, and the release version; [`.dockerignore`](.dockerignore) limits the build context to an allowlist |
 | [`create_secrets.sh`](create_secrets.sh) | Creates the deployment's password files once and never overwrites them |
 | [`set_passwords.sh`](set_passwords.sh) | Gives the running deployment's database the passwords its files hold now, after one was changed, and checks each with a new connection |
 | [`run_checks.sh`](run_checks.sh) | The fast offline check suite: compilation, Markdown consistency, the release-note check, the version guard and the offline unit and fixture tests, plus the transform-version guard in pre-commit and CI modes. The pre-commit hook, and the first stage of `run_ci_suite.sh` |
 | [`charts/pubdex/`](charts/pubdex/), [`KUBERNETES.md`](KUBERNETES.md) | The Helm chart, for a Kubernetes cluster: an evaluation mode with a PostgreSQL of its own, or a PostgreSQL server you run, from the same release images; the operator guide covers install, upgrade, rollback and uninstall, Secrets and settings, ingestion, ingress and TLS, and NetworkPolicy. [`charts/tests/`](charts/tests/) holds the chart's offline tests |
 | [`VERSIONING.md`](VERSIONING.md) | For operators: what a PubDex version number promises, the schema changes and the schema upgrade, which upgrades and rollbacks between PubDex releases are supported and which the suite runs, the release record, and the supported platforms with the Kubernetes window |
-| [`RELEASING.md`](RELEASING.md) | For maintainers: how a PubDex release is made, from its version and release notes through the build and verification at the tag to publication and the record commit, with the rules for a schema change; each command marked as run by the suite or only at a real PubDex release |
+| [`RELEASING.md`](RELEASING.md) | For maintainers: how a PubDex release is made, from its version and release notes through the build and verification at the tag to publication and the record of the release, with the rules for a schema change; each command marked as run by the suite or only at a real PubDex release |
 | [`release.sh`](release.sh) | Builds the artifact set of a PubDex release — the source archive, the Helm chart's package, both images, an SBOM of each, the provenance record and the checksum file — and verifies it; `setup` pulls the pinned SBOM tool; a separate `publish` step, which only the maintainer runs, pushes the two images |
 | [`releases/`](releases/README.md) | The release record: for each published PubDex release its commit, tag, image digests, schema changes and checksum file, and in `FLOOR` the oldest release an upgrade may start from |
 | [`setup_cluster_tools.sh`](setup_cluster_tools.sh) | Installs the helm, kubectl and kind that [`DB/lib/cluster_tools.sh`](DB/lib/cluster_tools.sh) pins under `.tools/`, each checked against its pinned SHA-256, for the Kubernetes checks |
@@ -98,6 +102,7 @@ NLnet project number: 2026-02-585.
 | [`TASK_2A.md`](TASK_2A.md) | The acceptance record for the container image and the Compose deployment |
 | [`TASK_2B.md`](TASK_2B.md) | The acceptance record for the Helm chart and its tests on a disposable cluster |
 | [`TASK_2C.md`](TASK_2C.md) | The acceptance record for release automation, the schema upgrade and upgrade and rollback tests; PubDex 0.2.0, published 2026-11-27 |
+| [`TASK_3A.md`](TASK_3A.md) | The acceptance record for the versioned read API, field provenance, source coverage, the OpenAPI document and the example clients; PubDex 0.4.0 |
 | [`DEVELOPMENT_METHODS.md`](DEVELOPMENT_METHODS.md) | How the initial public baseline was prepared, reviewed and verified |
 | [`QUICKSTART.md`](QUICKSTART.md) | Clean clone to a running database with demo data, a query over what landed, and an export |
 | [`QUICKSTART_CURATION.md`](QUICKSTART_CURATION.md) | Curation, aliases and reporting exports on top of that state |
@@ -144,6 +149,10 @@ docker compose run --rm demo                     # optional: the synthetic demon
 [`DEPLOYMENT.md`](DEPLOYMENT.md) starts with this short path and covers the
 rest: a published image without a clone, settings, secrets, health checks,
 storage, backup and restore, ingestion, and checking a deployment.
+[`API.md`](API.md) is for the clients of the read service: version 1 of the
+read API, under `/v1/`. Anyone who can reach the service can read every
+publication it serves and the names and ORCID iDs of the people the roster
+marks internal.
 
 ### Running PubDex on Kubernetes
 
@@ -323,7 +332,7 @@ Two licences, split by what a file *is*:
 
 | What | Licence | Covers |
 |---|---|---|
-| Code | MIT — [`LICENSE`](LICENSE) | The Python package, the SQL schemas and migrations under [`DB/init/`](DB/init/), and the executable shell scripts |
+| Code | MIT — [`LICENSE`](LICENSE) | The Python package, the SQL schemas and migrations under [`DB/init/`](DB/init/), and the executable shell and Python scripts, the example clients under [`examples/`](examples/) included |
 | Content | CC BY 4.0 — [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0) | The Markdown documentation and the synthetic fixtures and examples under [`DB/tests/fixtures/`](DB/tests/fixtures/) |
 
 Two things this repository does **not** relicense:

@@ -51,15 +51,17 @@ def test_a_record_that_cannot_be_supported_is_refused(rows, detail) -> None:
 
 
 @pytest.mark.parametrize("reason", [schema.SCHEMA_UPGRADE_REQUIRED, schema.SCHEMA_NOT_SUPPORTED])
-def test_both_http_endpoints_explain_the_schema_and_liveness_is_independent(reason) -> None:
+def test_every_http_endpoint_explains_the_schema_and_liveness_is_independent(reason) -> None:
     message = "database schema version 0000; this application supports 0001. Run python -m people_pubs.schema upgrade."
     source = StandInSource(failure=SchemaUnavailable(schema.Refused(message, reason)))
     assert get(source, "/livez").json() == {"status": "alive"}
     assert source.calls == []
     assert get(source, "/readyz").json() == {"status": "not_ready", "reason": reason, "message": message}
-    response = get(source, "/v0/publications")
-    assert response.status_code == 503
-    assert response.json() == {"error": {"code": reason, "message": message}}
+    for target in ("/v1/publications", "/v1/publications?person=1", "/v1/publications/1", "/v1/people",
+                   "/v1/people/1", "/v1/coverage"):
+        response = get(source, target)
+        assert response.status_code == 503, target
+        assert response.json() == {"error": {"code": reason, "message": message}}
 
 
 def test_each_read_checks_the_schema_before_reading_in_the_same_session(monkeypatch) -> None:
@@ -92,7 +94,8 @@ def test_each_read_checks_the_schema_before_reading_in_the_same_session(monkeypa
     source.list_publications(after=0, limit=1)
     with pytest.raises(SchemaUnavailable, match="schema changed"):
         source.list_publications(after=0, limit=1)
-    assert events == ["check", "read", "check", "read", "check"]
+    # Readiness reads each of the four snapshots in the one checked session.
+    assert events == ["check", "read", "read", "read", "read", "check", "read", "check"]
 
 
 @pytest.mark.parametrize("failure", [None, schema.Refused("schema refused"), RuntimeError("query failed")])

@@ -50,7 +50,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
 from people_pubs.sync.job_exit import exit_if_errors
 from people_pubs.utils.identifiers import normalize_orcid
 
@@ -72,7 +72,11 @@ from people_pubs.db.people import (
     upsert_person_name_alias,
 )
 from people_pubs.db.publications import (
+    PROVENANCE_FIELDS,
     build_source_provenance,
+    field_provenance_patch,
+    holding_field_provenance,
+    load_field_provenance,
     merge_publication_provenance,
     merge_publication_source_provenance,
     merge_raw_json,
@@ -682,9 +686,21 @@ def update_publication_in_place(
     raw_json_patch: Optional[Dict[str, Any]],
     is_preprint: Optional[bool],
     dry_run: bool,
+    source: Optional[str],
+    supplied_fields: Collection[str],
+    carried_provenance: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """
     Update only provided non-None fields; raw_json is merged with raw_json_patch.
+
+    Field provenance: each of title, year and venue that this call writes and
+    that is in supplied_fields -- the fields whose value the source supplied --
+    is recorded as source's. A written field outside supplied_fields is a value
+    passed back where the source had none: it is recorded only where
+    carried_provenance (the field provenance of the record it was taken from,
+    the loser of a duplicate merge) holds an entry for that very value, and
+    otherwise keeps the entry it has. A field this call does not write keeps
+    its entry.
     """
     def _clean_str(value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -731,6 +747,30 @@ def update_publication_in_place(
         )
         params["source_provenance_patch"] = Jsonb(build_source_provenance(raw_json_patch))
 
+    written = {
+        name: value
+        for name, value in (("title", title), ("year", year), ("venue", venue))
+        if value is not None
+    }
+    supplied = set(supplied_fields)
+    if not supplied <= set(PROVENANCE_FIELDS):
+        raise ValueError(f"supplied_fields names fields field provenance does not record: {sorted(supplied)}")
+    provenance_patch = field_provenance_patch(
+        {name: value for name, value in written.items() if name in supplied},
+        {name: source for name in supplied},
+    )
+    if carried_provenance:
+        for name, entry in holding_field_provenance(
+            carried_provenance,
+            {name: value for name, value in written.items() if name not in supplied},
+        ).items():
+            provenance_patch[name] = entry
+    if provenance_patch:
+        sets.append(
+            "field_provenance = COALESCE(field_provenance, '{}'::jsonb) || %(field_provenance_patch)s"
+        )
+        params["field_provenance_patch"] = Jsonb(provenance_patch)
+
     sets.append("updated_at = NOW()")
 
     if not sets:
@@ -748,6 +788,27 @@ def update_publication_in_place(
 
     with conn.cursor() as cur:
         cur.execute(sql, params)
+
+
+def loser_field_provenance(
+    conn: psycopg.Connection,
+    pub: PubRow,
+    winner: PubRow,
+    *,
+    dry_run: bool,
+) -> Optional[Dict[str, Any]]:
+    """
+    The field provenance a backfill's DOI merge carries onto the winner.
+
+    The backfills pass pub's own value back where their source has none. When
+    pub loses the merge, such a value is the loser's, written onto the winner:
+    it keeps the loser's entry where that entry holds for it. When pub wins,
+    the value is the winner's own and keeps its entry, so nothing is carried;
+    nor in a dry run, which writes nothing.
+    """
+    if dry_run or winner.pub_id == pub.pub_id:
+        return None
+    return load_field_provenance(conn, pub.pub_id)
 
 
 def _clear_publication_doi(conn: psycopg.Connection, pub_id: int, *, dry_run: bool) -> None:
@@ -1031,6 +1092,10 @@ def backfill_one(
     fallback_year = pub.year
     pub_date = pick_publication_date(cr_msg, fallback_year)
     cr_year = pub_date.year if pub_date else (fallback_year if isinstance(fallback_year, int) else None)
+    # The fields Crossref supplied; a year from the row itself is not Crossref's.
+    crossref_fields = {name for name, value in (("title", cr_title), ("venue", cr_venue)) if value}
+    if pick_publication_date(cr_msg, None) is not None:
+        crossref_fields.add("year")
 
     is_preprint = guess_is_preprint(cr_msg, cr_doi, cr_venue, cr_title or pub.title)
 
@@ -1078,6 +1143,9 @@ def backfill_one(
                 raw_json_patch=raw_patch,
                 is_preprint=is_preprint,
                 dry_run=dry_run,
+                source="crossref",
+                supplied_fields=crossref_fields,
+                carried_provenance=loser_field_provenance(conn, pub, winner, dry_run=dry_run),
             )
             stats.updated += 1
             stats.merged += 1
@@ -1123,6 +1191,8 @@ def backfill_one(
         raw_json_patch=raw_patch,
         is_preprint=is_preprint,
         dry_run=dry_run,
+        source="crossref",
+        supplied_fields=crossref_fields,
     )
     stats.updated += 1
     _record_pub_changes(

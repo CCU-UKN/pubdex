@@ -306,10 +306,14 @@ Never apply it to a database that has the record. The schema changes it lists
 may redefine objects of this patch: `0003` replaces
 `biblio.publication_dedup_memberships` with a view that applies the canon type
 policy, `0005` replaces `biblio.publications_with_pub_date` with one that
-reads the date readers, and `0006` replaces `biblio.publications_canon` with
-one that has the tracking path ([`CANON_POLICY.md`](CANON_POLICY.md)). The
-patch would put back its own definitions while the record still lists the
-changes, so that no schema upgrade ever restores them. On such a database, run the schema upgrade alone.
+reads the date readers, `0006` replaces `biblio.publications_canon` with
+one that has the tracking path ([`CANON_POLICY.md`](CANON_POLICY.md)), and
+`0008` replaces `biblio.refresh_serving_snapshots()` with one that also
+refreshes the read API's snapshots. The patch would put back its own
+definitions while the record still lists the changes, so that no schema
+upgrade ever restores them; on a database with `0008` it stops at its first
+`DROP MATERIALIZED VIEW`, since the read API's snapshots depend on the one it
+drops. On such a database, run the schema upgrade alone.
 The restore helper follows this rule by default.
 
 ## 3.3 Migration Model And Re-Run Safety
@@ -510,9 +514,9 @@ waits for in-flight ingestion, recomputes everything it committed, and
 writers that arrive meanwhile evaluate the new rules once it commits, so the
 cached flags can never disagree with the committed rules whichever side
 commits first (this needs `READ COMMITTED`, which every shipped writer uses).
-The two serving snapshots are then refreshed together in a second
-transaction (§9). A failed refresh leaves rules and flags consistent and both
-snapshots at their previous state — retry with
+The serving snapshots are then refreshed together in a second
+transaction (§9). A failed refresh leaves rules and flags consistent and
+every snapshot at its previous state — retry with
 `attribution_rules recompute --refresh-only` or
 `./refresh_publications_canon_web.sh`.
 
@@ -520,11 +524,14 @@ snapshots at their previous state — retry with
 `STABLE`, not `IMMUTABLE`. Full matching contract: `SCRIPTS.md` →
 *Institutional attribution*.
 
-## 9) PubDex Canonical Web Snapshot
+## 9) PubDex Serving Snapshots
 
-The snapshot (`biblio.publications_canon_web`) is created by
-`init/010_ingestion_runtime_schema.sql`; apply that patch once on databases
-that predate it.
+The serving snapshots are materialized views that the read service (§11)
+reads: `biblio.publication_dedup_map_web` and
+`biblio.publications_canon_web`, created by
+`init/010_ingestion_runtime_schema.sql` (apply that patch once on databases
+that predate it), and the read API's four `biblio.api_v1_*` snapshots,
+created by schema change `0008` through the schema upgrade.
 
 Refresh manually:
 
@@ -534,23 +541,24 @@ Refresh manually:
 
 The refresh:
 
-- refreshes `biblio.publication_dedup_map_web` and
-  `biblio.publications_canon_web` with `REFRESH MATERIALIZED VIEW CONCURRENTLY`
-  inside one transaction, so readers keep the previous pair until the commit
-  publishes the new pair together
-- keeps both snapshots readable while the refresh runs; a failure rolls the
-  whole transaction back and leaves the previous pair in place
+- refreshes the serving snapshots, `biblio.publication_dedup_map_web`,
+  `biblio.publications_canon_web` and the read API's `biblio.api_v1_*`
+  snapshots (schema change `0008`), with `REFRESH MATERIALIZED VIEW
+  CONCURRENTLY` inside one transaction, so readers keep the previous
+  snapshots until the commit publishes the new ones together
+- keeps every snapshot readable while the refresh runs; a failure rolls the
+  whole transaction back and leaves the previous snapshots in place
 - uses a transaction-level PostgreSQL advisory lock to serialize overlapping
   refreshes (the attribution command's refresh takes the same lock)
 - records a common `snapshot_refreshed_at` value in every snapshot row
 
 Refreshing a materialized view takes its owner, the bootstrap superuser in a
-default installation. The ingestion role `app_writer` refreshes the pair
-through `biblio.refresh_serving_snapshots()` instead, which runs as their
-owner, does exactly what the script does, and may be executed by `app_writer`
-alone; `attribution_rules` uses it, so every step of that command works as
-`app_writer`. `app_writer` still cannot refresh, alter or drop the snapshots
-directly. Without the script's container name, as in the Compose deployment,
+default installation. The script calls `biblio.refresh_serving_snapshots()`,
+which runs as the snapshots' owner and does all of the above; the ingestion
+role `app_writer` refreshes through the same function, which `app_writer`
+alone may execute. `attribution_rules` uses it, so every step of that command
+works as `app_writer`. `app_writer` still cannot refresh, alter or drop the
+snapshots directly. Without the script's container name, as in the Compose deployment,
 refresh with `python -m people_pubs.sync.attribution_rules recompute
 --refresh-only`.
 
@@ -701,46 +709,30 @@ disposable database of your own:
 PEOPLE_PUBS_INTEGRATION_DSN="postgresql://..." ./run_integration_tests.sh
 ```
 
-## 11) Read Service (Preliminary HTTP API)
+## 11) Read Service
 
-`python -m people_pubs.api` serves the canonical publication list over HTTP,
-read-only, from the serving snapshot `biblio.publications_canon_web` (§9). It
-is the foundation of the versioned read API, not that API: everything under
-`/v0/` is preliminary, and its format may change without notice.
+`python -m people_pubs.api` serves version 1 of the read API over HTTP,
+read-only, from the serving snapshots (§9): the canonical publications with
+their internal authors, sources and field provenance, the people the roster
+marks internal, and source coverage, under `/v1/`. [`../API.md`](../API.md)
+documents it for its clients — every endpoint, paging, filters, the error
+codes — and `people_pubs/api/openapi.json`, served at `GET /v1/openapi.json`,
+is its machine-readable description. This section covers running it.
+
+The service has no authentication: whoever can reach it can read every
+publication it serves and the names and ORCID iDs of the internal people.
+Provider payloads, affiliations, external co-authors and everything in
+`pii` stay out.
 
 | Request | Answer |
 |---|---|
 | `GET /livez` | `200 {"status": "alive"}` while the process runs; the database is not consulted |
-| `GET /readyz` | `200 {"status": "ready"}` when a database connection is available within the configured wait and the snapshot can be read with it; otherwise `503 {"status": "not_ready", "reason": "database_unavailable"}` (no connection in time, or the query ran out of time) or `"read_surface_unavailable"` (connected, but the snapshot, one of its columns or the privilege to read it is missing, or the snapshot is not populated) |
-| `GET /v0/publications` | `200 {"items": [...], "limit": 25, "next_after": null}`: at most `limit` publications in ascending `pub_id` order |
+| `GET /readyz` | `200 {"status": "ready"}` when a database connection is available within the configured wait, the schema is one this release supports and every serving snapshot the service reads can be read with it; otherwise `503 {"status": "not_ready", "reason": ...}` with `database_unavailable` (no connection in time, or the query ran out of time), `read_surface_unavailable` (connected, but a snapshot, one of its columns or the privilege to read it is missing, or a snapshot is not populated), or `schema_upgrade_required` or `schema_not_supported` with a `message` naming the schema upgrade |
 
-`limit` is a whole number from 1 to 100 (default 25). `after` is a `pub_id`
-(default 0); the page starts after it. `next_after` is the value of `after`
-for the next page, or `null` on the last one, so an empty result is
-`{"items": [], "limit": 25, "next_after": null}`. Each item has exactly the
-fields of the CSV export (`SCRIPTS.md` → *Export canonical publications*):
-`pub_id`, `doi`, `title`, `year`, `venue`, `source_of_truth`,
-`internal_authors`, with `null` for a missing value. Provider payloads,
-affiliations, person records and everything in `pii` stay out. A page read
-across a snapshot refresh can miss or repeat a publication; stable paging is
-part of the versioned API.
-
-Only `GET` and `HEAD` are served, on exactly these paths. An error is
-`{"error": {"code": ..., "message": ...}}`, plus `"parameter"` for a bad
-value, with a fixed message per code: `invalid_parameter` (400: a bad value
-of `limit` or `after`, or either given twice), `unknown_parameter` (400: any
-other query parameter), `not_found` (404), `method_not_allowed` (405),
-`database_unavailable` and `read_surface_unavailable` (503), `internal_error`
-(500), and `http_error` for any other HTTP error. No response contains an
-exception text, SQL, host or connection detail. Two answers come from the
-HTTP server itself, as plain text: 503 while it already holds its maximum
-of 100 concurrent connections or requests, and 400 for a request that is
-not valid HTTP.
-
-The snapshot changes only when it is refreshed (§9): `attribution_rules`
-refreshes it after a rule change, `./refresh_publications_canon_web.sh` on its
-schedule. Refreshing it takes the role that owns it, the bootstrap superuser
-in a default installation, or `app_writer` through
+The snapshots change only when they are refreshed (§9): `attribution_rules`
+refreshes them after a rule change, `./refresh_publications_canon_web.sh` on
+its schedule. Refreshing them takes the role that owns them, the bootstrap
+superuser in a default installation, or `app_writer` through
 `biblio.refresh_serving_snapshots()`.
 
 The application image runs this service by default, and the Compose
@@ -775,7 +767,7 @@ with status 2 and names the variable at fault, never its value.
 Every session the service opens is read-only (`default_transaction_read_only`)
 and limited by the statement timeout, after any options the connection string
 sets, so even a role that could write cannot write through it. Use
-`app_readonly`, which may read the snapshot and nothing in `pii`.
+`app_readonly`, which may read the serving snapshots and nothing in `pii`.
 
 The server has to authenticate every connection by SCRAM
 (`require_auth=scram-sha-256`) or, when no password file is set, may not ask
@@ -806,7 +798,7 @@ From another shell:
 
 ```bash
 curl -s http://127.0.0.1:8000/readyz
-curl -s 'http://127.0.0.1:8000/v0/publications?limit=5'
+curl -s 'http://127.0.0.1:8000/v1/publications?limit=5'
 ```
 
 The service starts whether or not the database is up: start-up never

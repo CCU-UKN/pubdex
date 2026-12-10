@@ -133,7 +133,7 @@ def test_helm_test_asks_the_read_service_as_a_client(helm, case: str) -> None:
     *_, script, url = container["command"]
     assert container["command"][:3] == ["python", "-I", "-c"]
     assert url == f"http://{RELEASE}-api:{values['api']['service']['port']}"
-    assert '"/readyz", "/v0/publications?limit=1"' in script
+    assert '"/readyz", "/v1/publications?limit=1"' in script
     assert not [obj for obj in rendered.objects if obj["kind"] == "Pod" and obj is not pod.owner], \
         "helm test's pod is the only bare pod"
 

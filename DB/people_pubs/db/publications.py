@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import psycopg
 from psycopg.rows import dict_row
@@ -79,6 +79,148 @@ _RAW_KEY_SOURCE_TOKENS = {
     "datacite": "datacite",
     "semantic": "semantic",
 }
+
+#: The fields of biblio.publications whose source field_provenance records.
+PROVENANCE_FIELDS = ("title", "year", "venue")
+
+
+# ---------------------------------------------------------------------------
+# Field provenance (biblio.publications.field_provenance)
+#
+# Per field, the source family that wrote the value, together with that value:
+# {"title": {"source": "crossref", "value": "..."}, "year": {...}, ...}. A
+# writer records an entry only for a value the source supplied, in the
+# statement that writes the value, and merges it over the stored entries:
+# field_provenance = COALESCE(field_provenance, '{}') || patch. A field it does
+# not write keeps its entry. The source holds only while the recorded value
+# equals the field's current value, so a write that records nothing leaves the
+# field's source unknown, never wrong.
+# ---------------------------------------------------------------------------
+
+
+def provenance_source(source: str) -> str:
+    """source as a recorded source family; ValueError for anything else."""
+    family = (source or "").strip().lower() if isinstance(source, str) else ""
+    if family not in _SOURCE_ORDER:
+        raise ValueError(f"not a source family field provenance records: {source!r}")
+    return family
+
+
+def _recordable_value(field: str, value: Any) -> Any:
+    """value as an entry records it, or None when it records nothing: an empty
+    value is never written, and a year that is not a whole number is left
+    unrecorded rather than recorded in a form the column does not hold."""
+    if field == "year":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+    if not isinstance(value, str) or not value:
+        return None
+    return value
+
+
+def _check_fields(fields: Any) -> None:
+    unknown = sorted(set(fields) - set(PROVENANCE_FIELDS))
+    if unknown:
+        raise ValueError(f"field provenance records only {', '.join(PROVENANCE_FIELDS)}, not {', '.join(unknown)}")
+
+
+def field_provenance_patch(
+    supplied: Mapping[str, Any],
+    sources: Mapping[str, Optional[str]],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    The entries a write records: one per field of supplied -- the values the
+    source supplied, as the write stores them -- with the source family
+    sources names for it. A field without a source, or with an empty value,
+    gets no entry.
+    """
+    _check_fields(supplied)
+    _check_fields(sources)
+    patch: Dict[str, Dict[str, Any]] = {}
+    for field in PROVENANCE_FIELDS:
+        if field not in supplied or sources.get(field) is None:
+            continue
+        value = _recordable_value(field, supplied[field])
+        if value is None:
+            continue
+        patch[field] = {"source": provenance_source(sources[field]), "value": value}
+    return patch
+
+
+def field_source(field_provenance: Any, field: str, value: Any) -> Optional[str]:
+    """
+    The source field_provenance names for field while its recorded value equals
+    value, the field's current value; None (unknown) otherwise.
+    """
+    entry = field_provenance.get(field) if isinstance(field_provenance, dict) else None
+    if not isinstance(entry, dict) or value is None or "value" not in entry:
+        return None
+    recorded = entry["value"]
+    if isinstance(recorded, bool) or isinstance(value, bool) or recorded != value:
+        return None
+    source = entry.get("source")
+    return source if isinstance(source, str) and source else None
+
+
+def holding_field_provenance(
+    field_provenance: Any,
+    values: Mapping[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    The entries of field_provenance that hold for values: for values another
+    record supplies to a write (the loser of a duplicate merge), that record's
+    entries, where they still hold.
+    """
+    _check_fields(values)
+    held: Dict[str, Dict[str, Any]] = {}
+    for field in PROVENANCE_FIELDS:
+        if field in values and field_source(field_provenance, field, values[field]) is not None:
+            held[field] = dict(field_provenance[field])
+    return held
+
+
+def merge_field_provenance(
+    winner: Any,
+    loser: Any,
+    taken_from_loser: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    The field provenance of a duplicate merge's winner: the winner's own
+    entries, and for each field whose value the merge takes from the loser
+    (taken_from_loser: field -> that value), the loser's entry if it holds for
+    the value, else none.
+    """
+    _check_fields(taken_from_loser)
+    if not taken_from_loser:
+        return winner if isinstance(winner, dict) else None
+    merged = dict(winner) if isinstance(winner, dict) else {}
+    held = holding_field_provenance(loser, taken_from_loser)
+    for field in taken_from_loser:
+        merged.pop(field, None)
+        if field in held:
+            merged[field] = held[field]
+    return merged if merged or isinstance(winner, dict) else None
+
+
+def load_field_provenance(conn: psycopg.Connection, pub_id: int) -> Optional[Dict[str, Any]]:
+    """The stored field_provenance of one publication; None when it has none."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT field_provenance FROM biblio.publications WHERE pub_id = %s", (pub_id,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    value = row["field_provenance"] if isinstance(row, dict) else row[0]
+    return value if isinstance(value, dict) else None
+
+
+def _upsert_field_sources(pub: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """The source family of each field an upsert writes: pub["field_source"]
+    for every field, unless pub["field_sources"] names the field."""
+    default = pub.get("field_source")
+    per_field = pub.get("field_sources") or {}
+    _check_fields(per_field)
+    return {field: per_field[field] if field in per_field else default for field in PROVENANCE_FIELDS}
 
 
 def _split_source_tokens(value: str) -> List[str]:
@@ -370,6 +512,10 @@ def _source_of_truth_from_pub(pub: Dict[str, Any], raw_updates: Dict[str, Any]) 
     return merge_source_of_truth("", "+".join(source_tokens)) or "unknown"
 
 
+class EmptyDoiError(ValueError):
+    """A publication whose DOI normalizes to nothing; the upsert skips it."""
+
+
 def _prepare_publication_row(
     pub: Dict[str, Any],
     existing: Optional[Dict[str, Any]] = None,
@@ -377,12 +523,25 @@ def _prepare_publication_row(
     doi_raw = (pub.get("doi") or "").strip().lower()
     doi = normalize_doi(doi_raw)
     if not doi:
-        raise ValueError("empty normalized DOI")
+        raise EmptyDoiError("empty normalized DOI")
 
     existing = existing or {}
-    title = (pub.get("title") or "").strip() or existing.get("title")
+    # What the source supplied; a field it left empty keeps the stored value,
+    # which is not the source's and gets no provenance entry.
+    supplied: Dict[str, Any] = {}
+    incoming_title = (pub.get("title") or "").strip()
+    if incoming_title:
+        supplied["title"] = incoming_title
+    if pub.get("year") is not None:
+        supplied["year"] = pub.get("year")
+    incoming_venue = pub.get("venue") or pub.get("journal_name")
+    if incoming_venue:
+        supplied["venue"] = incoming_venue
+    field_provenance = field_provenance_patch(supplied, _upsert_field_sources(pub))
+
+    title = incoming_title or existing.get("title")
     year = pub.get("year") if pub.get("year") is not None else existing.get("year")
-    venue = (pub.get("venue") or pub.get("journal_name")) or existing.get("venue")
+    venue = incoming_venue or existing.get("venue")
     raw_updates = _raw_json_updates_from_pub(pub)
     incoming_sot = _source_of_truth_from_pub(pub, raw_updates)
 
@@ -423,6 +582,7 @@ def _prepare_publication_row(
         "source_of_truth": source_of_truth,
         "raw_json": raw_json,
         "source_provenance": source_provenance,
+        "field_provenance": field_provenance or None,
         "is_preprint": is_preprint,
     }
 
@@ -437,7 +597,7 @@ def upsert_publication(
 
     Schema assumed:
 
-        pub_id (PK) | doi | title | year | venue | source_of_truth | raw_json | source_provenance | is_preprint | created_at | updated_at
+        pub_id (PK) | doi | title | year | venue | source_of_truth | raw_json | source_provenance | field_provenance | is_preprint | created_at | updated_at
 
     Expected keys in `pub`:
       - doi                (str, REQUIRED – we skip rows without it)
@@ -455,10 +615,18 @@ def upsert_publication(
       - is_preprint        (bool, optional)
       - source_of_truth    (str, optional override; if absent we infer from
                             which raw_*_json blobs are present)
+      - field_source       (str, optional – the source family that supplied
+                            title, year and venue; recorded in field_provenance)
+      - field_sources      (dict, optional – field -> source family, for a
+                            call whose fields come from different sources;
+                            None for a field records nothing)
+
+    Field provenance is recorded only for the fields the call supplies; a
+    field filled from the stored row keeps its stored entry.
     """
     try:
         initial_row = _prepare_publication_row(pub)
-    except ValueError:
+    except EmptyDoiError:
         logging.warning(
             "upsert_publication: skipping publication with empty DOI "
             "(title=%r, source_hint=%r)",
@@ -498,6 +666,8 @@ def upsert_publication(
             row["raw_json"] = Json(row["raw_json"])
         if isinstance(row["source_provenance"], dict):
             row["source_provenance"] = Json(row["source_provenance"])
+        if isinstance(row["field_provenance"], dict):
+            row["field_provenance"] = Json(row["field_provenance"])
         cur.execute(
             """
             INSERT INTO biblio.publications (
@@ -508,6 +678,7 @@ def upsert_publication(
                 source_of_truth,
                 raw_json,
                 source_provenance,
+                field_provenance,
                 is_preprint,
                 created_at,
                 updated_at
@@ -520,6 +691,7 @@ def upsert_publication(
                 %(source_of_truth)s,
                 %(raw_json)s,
                 %(source_provenance)s,
+                %(field_provenance)s,
                 %(is_preprint)s,
                 now(),
                 now()
@@ -532,6 +704,10 @@ def upsert_publication(
                 source_of_truth = EXCLUDED.source_of_truth,
                 raw_json        = COALESCE(NULLIF(EXCLUDED.raw_json, '{}'::jsonb), biblio.publications.raw_json),
                 source_provenance = COALESCE(NULLIF(EXCLUDED.source_provenance, '{}'::jsonb), biblio.publications.source_provenance),
+                field_provenance = CASE
+                    WHEN EXCLUDED.field_provenance IS NULL THEN biblio.publications.field_provenance
+                    ELSE COALESCE(biblio.publications.field_provenance, '{}'::jsonb) || EXCLUDED.field_provenance
+                END,
                 is_preprint     = COALESCE(EXCLUDED.is_preprint, biblio.publications.is_preprint),
                 updated_at      = now()
             RETURNING pub_id

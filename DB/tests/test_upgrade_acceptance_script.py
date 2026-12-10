@@ -32,6 +32,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -566,3 +567,70 @@ def test_the_upgrade_acceptance_files_are_in_this_repository() -> None:
     assert SCRIPT.is_file()
     for name in ("compatible.sql", "incompatible.sql", "transform-version-suffix"):
         assert (ROOT / "DB/tests/release_overlay" / name).is_file()
+
+
+# --------------------------------------------------------------------------
+# Reading the publication from each release's read API
+# --------------------------------------------------------------------------
+# The application image an operator's stack is switched to, and the PubDex
+# version whose read API it serves.
+VERSION_OF_IMAGE = {"$A_APP": "$A_VERSION", "$B1_APP": "$B1_VERSION", "$B2_APP": "$B2_VERSION", "$app": "$version"}
+
+
+def test_each_read_of_the_publication_asks_the_read_api_of_the_images_in_use() -> None:
+    image = None
+    calls = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines():
+        switched = re.match(r'^\s*(?:use_images|switch_to) "(\$[A-Za-z0-9_]+)"', line)
+        if switched:
+            image = switched.group(1)
+        served = re.match(r'^\s*served ("[^"]*"|\S+) ("[^"]*"|\S+)$', line)
+        if served:
+            calls.append((served.group(2), image))
+            assert served.group(1).strip('"') == VERSION_OF_IMAGE[image], line
+    assert len(calls) == 11
+    assert [image for _, image in calls].count("$app") == 2, "the published release before the upgrade and after the rollback"
+    function = re.search(r"^served\(\) \{\n(.*?)^\}$", SCRIPT.read_text(encoding="utf-8"), re.S | re.M).group(1)
+    assert function.index('path="$(publications_path "$1")"') < function.index('http "$path?limit=100" "$LOGS/$2"')
+
+
+DEMO_DOI = "10.5555/pubdex-fixture-001"
+V0_ITEM = {"pub_id": 1, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+           "venue": "Journal of Synthetic Metadata", "source_of_truth": "crossref+orcid", "internal_authors": "Ada Example"}
+V1_ITEM = {"id": 1, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+           "venue": "Journal of Synthetic Metadata", "internal_authors": [{"person_id": 2, "display_name": "Ada Example"}],
+           "sources": [], "field_provenance": {"title": None, "year": None, "venue": None}}
+
+
+@pytest.mark.parametrize("item, path, accepted", [
+    (V0_ITEM, "/v0/publications", True),
+    (V1_ITEM, "/v1/publications", True),
+    (V1_ITEM, "/v0/publications", False),
+    (V0_ITEM, "/v1/publications", False),
+    (dict(V1_ITEM, internal_authors=[]), "/v1/publications", False),
+    (dict(V0_ITEM, title="Changed after backup"), "/v0/publications", False),
+], ids=["v0", "v1", "v1-item-at-v0", "v0-item-at-v1", "v1-no-author", "another-title"])
+def test_the_served_publication_is_checked_as_each_api_version_serves_it(tmp_path: Path, item: dict, path: str,
+                                                                         accepted: bool) -> None:
+    program = re.search(r"^SERVED_CHECK='\n(.*?)^'$", SCRIPT.read_text(encoding="utf-8"), re.S | re.M).group(1)
+    page = tmp_path / "page.json"
+    page.write_text(json.dumps({"items": [item], "limit": 100, "next_after": None}), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-I", "-c", program, str(page), DEMO_DOI, path], capture_output=True,
+                          text=True, timeout=60)
+    assert (proc.returncode == 0) == accepted, proc.stderr
+
+
+def test_b2s_checks_follow_the_overlay_and_the_services_own_queries() -> None:
+    from people_pubs.api import database
+
+    text = SCRIPT.read_text(encoding="utf-8")
+    overlay = (ROOT / "DB/tests/release_overlay/incompatible.sql").read_text(encoding="utf-8")
+    renamed = re.search(r"^ALTER MATERIALIZED VIEW (\S+) RENAME COLUMN title TO test_overlay_title;$", overlay, re.M)
+    assert renamed, "the overlay renames a title column"
+    assert f"SELECT test_overlay_title || '|' || year FROM {renamed.group(1)} WHERE" in text
+    [imported] = re.findall(r"^from people_pubs\.api\.database import (.+)$", text, re.M)
+    for name in imported.split(", "):
+        assert hasattr(database, name), name
+    assert "conn.execute(CHECK_SNAPSHOTS[0])" in text
+    assert "api_v1_publications" in repr(database.CHECK_SNAPSHOTS[0])
+    assert 'http "$(publications_path "$A_VERSION")" "$LOGS/publications-refused.json"' in text

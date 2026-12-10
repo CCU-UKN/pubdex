@@ -19,8 +19,8 @@ postgres.Dockerfile.dockerignore; every file an allowlist lets into a build
 context, read from the allowlists themselves at every run; build_image.sh and
 DB/lib/release_identity.sh, which write the images' labels; and everything
 under charts/pubdex/. Not shipped are the release record, the documents, the
-tests, CI and the suite's scripts, so the record commit, which adds a
-release's entry to releases/ while VERSION still names that release, passes.
+tests, CI and the suite's scripts, so a commit that adds a release's record
+to releases/ while VERSION still names that release passes.
 
 The allowlists are read as Docker reads a .dockerignore file, for the rules
 they hold: comment lines (#) and blank lines are skipped, the first rule, *,

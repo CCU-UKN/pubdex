@@ -30,11 +30,13 @@ path itself runs against real Docker, as stage 6 of run_ci_suite.sh.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import venv
 from pathlib import Path
@@ -1388,3 +1390,103 @@ def test_foreign_mounts_names_every_mount_but_the_projects_volumes_and_secret_fi
 def test_the_acceptance_files_are_in_this_repository() -> None:
     assert os.access(SCRIPT, os.X_OK)
     assert (ROOT / "DB" / "tests" / "compose.acceptance.yaml").is_file()
+
+
+@pytest.mark.parametrize("version, path", [
+    ("0.1.0", "/v0/publications"), ("0.2.0", "/v0/publications"), ("0.3.0", "/v0/publications"),
+    ("0.3.0-test.a1", "/v0/publications"), ("0.3.1", "/v0/publications"),
+    ("0.4.0", "/v1/publications"), ("0.4.0-test.b120261208", "/v1/publications"), ("0.10.0", "/v1/publications"),
+    ("1.3.0", "/v1/publications"),
+])
+def test_the_list_of_publications_is_read_from_each_releases_api_version(version: str, path: str) -> None:
+    proc = subprocess.run([BASH, "-c", 'source "$1"; publications_path "$2"', "bash",
+                           str(ROOT / "DB" / "lib" / "compose_acceptance.sh"), version],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and proc.stdout == f"{path}\n", proc.stderr
+
+
+# --------------------------------------------------------------------------
+# The read service's answers, as step 5 checks them
+# --------------------------------------------------------------------------
+def _check_program(name: str) -> str:
+    """The Python program of the script's function <name>."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index(f"\n{name}() {{")
+    return re.search(r"<<'PY'\n(.*?)^PY$", text[start:], re.S | re.M).group(1)
+
+
+def _run_check(tmp_path: Path, name: str, answers: list, *args: str) -> subprocess.CompletedProcess:
+    """Runs the program of function <name> on the answers, written to files,
+    followed by args, as the script does."""
+    paths = []
+    for n, answer in enumerate(answers):
+        paths.append(tmp_path / f"answer-{n}.json")
+        paths[-1].write_text(json.dumps(answer), encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", "-", *map(str, paths), *args], input=_check_program(name),
+                          capture_output=True, text=True, timeout=60)
+
+
+DEMO_DOI = "10.5555/pubdex-fixture-001"
+STAMP = "people_pubs/1.15.0"
+SOURCES = [{"source": family, "fetched_at": "2026-12-08T10:00:00+00:00", "transform_version": STAMP}
+           for family in ("crossref", "orcid")]
+V1_ITEM = {
+    "id": 3, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+    "venue": "Journal of Synthetic Metadata", "internal_authors": [{"person_id": 2, "display_name": "Ada Example"}],
+    "sources": SOURCES, "field_provenance": {field: {"source": "crossref"} for field in ("title", "year", "venue")},
+}
+V0_ITEM = {"pub_id": 3, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+           "venue": "Journal of Synthetic Metadata", "source_of_truth": "crossref+orcid",
+           "internal_authors": "Ada Example"}
+
+
+@pytest.mark.parametrize("item, accepted", [
+    (V1_ITEM, True),
+    (V0_ITEM, False),
+    (dict(V1_ITEM, internal_authors=[]), False),
+    (dict(V1_ITEM, internal_authors=[{"person_id": 2, "display_name": "Bert Example"}]), False),
+    (dict(V1_ITEM, sources=SOURCES[:1]), False),
+    (dict(V1_ITEM, sources=[dict(source, transform_version="people_pubs/1.14.0") for source in SOURCES]), False),
+    (dict(V1_ITEM, field_provenance={"title": {"source": "crossref"}, "year": None, "venue": None}), False),
+    (dict(V1_ITEM, venue=None), False),
+], ids=["v1", "v0", "no-internal-author", "another-author", "one-source", "another-transform-version",
+        "unknown-sources", "no-venue"])
+def test_the_demonstrations_publication_is_checked_as_v1_serves_it(tmp_path: Path, item: dict,
+                                                                   accepted: bool) -> None:
+    proc = _run_check(tmp_path, "publication_check", [{"items": [item], "limit": 100, "next_after": None}],
+                      DEMO_DOI, STAMP)
+    assert (proc.returncode == 0) == accepted, proc.stderr
+    assert proc.stdout == ("3 2 crossref+orcid\n" if accepted else "")
+
+
+PERSON = {"id": 2, "display_name": "Ada Example", "orcid": "0000-0000-0000-0001"}
+CARBERRY = {"id": 1, "display_name": "Josiah Carberry", "orcid": "0000-0002-1825-0097"}
+COVERAGE = {"publications": 1, "single_source_publications": 0,
+            "by_source": [{"source": "crossref", "publications": 1}, {"source": "orcid", "publications": 1}],
+            "by_number_of_sources": [{"sources": 2, "publications": 1}]}
+
+
+@pytest.mark.parametrize("people, person, coverage, accepted", [
+    ([CARBERRY, PERSON], PERSON, COVERAGE, True),
+    ([CARBERRY, PERSON, {"id": 4, "display_name": "Bert Example", "orcid": None}], PERSON, COVERAGE, False),
+    ([CARBERRY], PERSON, COVERAGE, False),
+    ([CARBERRY, dict(PERSON, orcid=None)], dict(PERSON, orcid=None), COVERAGE, False),
+    ([CARBERRY, PERSON], PERSON, dict(COVERAGE, single_source_publications=1), False),
+    ([CARBERRY, PERSON], PERSON, dict(COVERAGE, by_number_of_sources=[{"sources": 1, "publications": 1}]), False),
+], ids=["the-roster", "an-external-person", "no-author", "no-orcid", "single-source", "breadth"])
+def test_the_people_and_the_coverage_are_checked_as_the_demonstration_leaves_them(
+        tmp_path: Path, people: list, person: dict, coverage: dict, accepted: bool) -> None:
+    proc = _run_check(tmp_path, "people_check", [{"items": people, "limit": 100, "next_after": None}, person, coverage],
+                      "2")
+    assert (proc.returncode == 0) == accepted, proc.stderr
+    assert proc.stdout == ("Ada Example, Josiah Carberry\n" if accepted else "")
+
+
+def test_step_5_reads_the_publication_its_author_the_people_and_the_coverage_from_v1() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    step = text[text.index("# --- 5. "):text.index("# --- 6. ")]
+    order = ["http '/v1/publications?limit=100'", "publication_check", "read -r DEMO_PUB_ID DEMO_PERSON_ID",
+             "http '/v1/people?limit=100'", 'http "/v1/people/$DEMO_PERSON_ID"', "http /v1/coverage", "people_check"]
+    positions = [step.index(needle) for needle in order]
+    assert positions == sorted(positions)
+    assert "/v0/" not in text

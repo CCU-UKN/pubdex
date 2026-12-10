@@ -30,6 +30,7 @@ from people_pubs.dedupe_policy import choose_canonical_publication, publication_
 from people_pubs.db.connection import db_conn
 from people_pubs.db.people import person_is_internal_sql
 from people_pubs.db.publications import (
+    merge_field_provenance,
     merge_publication_provenance,
     merge_publication_source_provenance,
 )
@@ -145,7 +146,7 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
         cur.execute(
             """
             SELECT pub_id, doi, year, venue, source_of_truth, raw_json,
-                   source_provenance, is_preprint
+                   source_provenance, field_provenance, is_preprint
             FROM biblio.publications
             WHERE pub_id IN (%s, %s)
             """,
@@ -175,6 +176,18 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
         )
         merged_year = keep.get("year") if keep.get("year") is not None else drop.get("year")
         merged_venue = keep.get("venue") or drop.get("venue")
+        # The kept record's values keep their field provenance; a value taken
+        # from the dropped record takes that record's entry, where it holds.
+        taken_from_drop = {}
+        if keep.get("year") is None and drop.get("year") is not None:
+            taken_from_drop["year"] = merged_year
+        if not keep.get("venue") and drop.get("venue"):
+            taken_from_drop["venue"] = merged_venue
+        merged_field_prov = merge_field_provenance(
+            keep.get("field_provenance"),
+            drop.get("field_provenance"),
+            taken_from_drop,
+        )
 
         # final (non-preprint) should dominate
         merged_is_preprint = bool(keep.get("is_preprint")) and bool(drop.get("is_preprint"))
@@ -188,6 +201,7 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
                 source_of_truth = %s,
                 raw_json = %s,
                 source_provenance = %s,
+                field_provenance = %s,
                 is_preprint = %s,
                 updated_at = now()
             WHERE pub_id = %s
@@ -199,6 +213,7 @@ def merge_publications(conn: psycopg.Connection, keep_pub_id: int, drop_pub_id: 
                 merged_sot,
                 Jsonb(merged_raw) if merged_raw is not None else None,
                 Jsonb(merged_prov) if merged_prov else None,
+                Jsonb(merged_field_prov) if merged_field_prov is not None else None,
                 merged_is_preprint,
                 keep_pub_id,
             ),

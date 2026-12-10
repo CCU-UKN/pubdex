@@ -8,7 +8,7 @@ working directory:
 | Command | What it runs | Needs |
 |---|---|---|
 | [`./run_checks.sh`](../run_checks.sh) | The **default offline check suite**: compilation of `people_pubs` and its tests, the Markdown link and path check, the release-note check of `VERSION`'s section in `CHANGELOG.md` against the tree and the preceding PubDex release in the release record ([`check_release_notes.py`](check_release_notes.py)), the version guard ([`check_version_guard.py`](check_version_guard.py)), which refuses a tree that carries the version of a published PubDex release but ships other files than that release's commit, the offline unit and source-fixture tests, and — when a commit range or the staged index is supplied — the transform-version guard. It is the pre-commit hook and the everyday command. Its tests run in a cleared environment (see *Isolation and cleanup*), so they stay offline and complete whatever the caller exports. | `.venv` with `requirements-dev.txt`, in a Git checkout; no database, no Docker, no network |
-| [`./run_ci_suite.sh`](../run_ci_suite.sh) | The **complete verification suite**, the command public CI runs: the eleven stages below, in order, stopping at the first failure with that stage's exit status. `--base <sha> [--head <sha>]` adds the transform-version guard over that commit range and the check of the files its commits add or change; an empty or all-zero base (the first push of a branch) gives the guard no range, as in `run_checks.sh`, and makes the secrets check read every commit reachable from the head. | the same `.venv`, the PostgreSQL client `psql` on PATH for stage 5, a Git checkout (with the complete history for a range, and with the commit of the PubDex release `VERSION` names once that release is published), the pinned helm, kubectl and kind that [`../setup_cluster_tools.sh`](../setup_cluster_tools.sh) installs, the pinned SBOM tool that `../release.sh setup` pulls, Linux on x86_64 for stages 9-11, and a Docker Engine 28.0.1 or later, except 28.2.0 to 28.3.2, with the buildx plugin and the Compose plugin 2.24.0 or later on the same machine — see *Running the suite elsewhere* |
+| [`./run_ci_suite.sh`](../run_ci_suite.sh) | The **complete verification suite**, the command public CI runs: the eleven stages below, in order, stopping at the first failure with that stage's exit status. `--base <sha> [--head <sha>]` adds the transform-version guard over that commit range and the check of the files its commits add or change; an empty or all-zero base (the first push of a branch) gives the guard no range, as in `run_checks.sh`, and makes the secrets check read every commit reachable from the head. | the same `.venv`, the PostgreSQL client `psql` and `curl` on PATH for stage 5, a Git checkout (with the complete history for a range, and with the commit of the PubDex release `VERSION` names once that release is published), the pinned helm, kubectl and kind that [`../setup_cluster_tools.sh`](../setup_cluster_tools.sh) installs, the pinned SBOM tool that `../release.sh setup` pulls, Linux on x86_64 for stages 9-11, and a Docker Engine 28.0.1 or later, except 28.2.0 to 28.3.2, with the buildx plugin and the Compose plugin 2.24.0 or later on the same machine — see *Running the suite elsewhere* |
 
 The stages of `./run_ci_suite.sh`:
 
@@ -811,7 +811,7 @@ each has the tests listed above:
 - `tests/test_install_locked.py` runs the real `install_locked.py` in a virtual environment without pip, into which `install_pip.py` installs a wheel of the pip installed with the tests, with synthetic locks and wheels: the real pip installs the lock from the wheelhouse alone, without network where a namespace is possible, and whatever pip's configuration files and variables say about indexes, extra file locations, hash checking or the destination; `--network-isolation required` without a namespace installs nothing; and a wheelhouse with a file missing, an extra, changed or linked one, a source archive where a wheel is locked, two files for one pin or another version stops the run before pip. The C build runs on a synthetic psycopg-c source archive whose build backend records the directory it runs in, the `PATH` it sees and the `pg_config` it finds: with the wheelhouse, the three locks, `--pg-config`, `--build-only` and `--built` given relative to the caller's directory, the build finds its inputs although pip and the backend run elsewhere, `PATH` holds no relative entry, the chosen `pg_config` wins over another one on `PATH`, and the build environment's pip is the one `--pip-lock` fixes; a `--pg-config` that is not the `pg_config` the build finds first is refused. Unit tests pin the requirements each psycopg implementation installs — psycopg-c by the hash of its build, or not at all — the record of a built psycopg-c wheel, which has to describe the verified archive and the wheel beside it, the build's environment without `PYTHON*` variables, the caller's `HOME` or pip's settings, the final check, which refuses another implementation than the one asked for, a libpq older than 16 and an installed psycopg-binary, and the detection of an `unshare` that does not isolate.
 - `tests/test_offline_isolation.py` runs the real `./run_tests.sh`, `../run_checks.sh` and `../run_ci_suite.sh` from a scratch checkout whose interpreter only records how it was called, with test DSNs, `PEOPLE_DB_DSN`, `PG*` and `POSTGRES_*` settings, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `PYTHONPATH` and `PEOPLE_PUBS_SKIP_DOTENV=0` exported: standalone and as stage 1 of the complete suite, pytest starts with none of them, with `PEOPLE_PUBS_SKIP_DOTENV=1` and no narrowing argument, while a commit range still reaches the transform-version guard and an all-zero base still counts as no range; `run_checks.sh` runs the release-note check, with `PEOPLE_PUBS_SKIP_DOTENV=1`, and the version guard after the Markdown check and before the tests.
 - `tests/test_release_notes.py` runs `check_release_notes.py` on the checkout, which passes, and on fixture trees, each a repository root of its own with `VERSION`, a release record, `DB/schema/`, a transform version and `CHANGELOG.md`, in which one rule is broken: a missing section, two sections of one version, each missing heading, headings out of order or after another subsection; a new schema change that *Schema changes* does not name as a code span in a list item of its own, or names without saying "backward compatible" or "not backward compatible" as its file declares; a named schema change that does not exist or has another name; text other than "None." when no schema change is new; a schema change of the preceding PubDex release missing from `DB/schema/` or edited; *Ingestion changes* "None." with a new transform version, text without the new transform version, or text with an unchanged one; *Upgrade and rollback* without the floor or the preceding PubDex release, without saying that a raised floor was raised, or without saying that the rollback is a restore when a new schema change is not backward compatible; a test release's version in `VERSION`; a patch release with a new schema change or a new transform version. Each fails with status 1 and a message naming what is wrong, and trees that follow every rule pass: a minor release with a backward-compatible schema change, a patch release that changes nothing, and a minor release with a schema change that is not backward compatible and a raised floor.
-- `tests/test_version_guard.py` checks what `check_version_guard.py` counts as shipped on the checkout: every file the Dockerfiles copy from the build context and every file each allowlist rule matches, found independently with `pathlib`'s glob, is shipped, and so are both Dockerfiles, both allowlists, `build_image.sh`, `lib/release_identity.sh` and `charts/pubdex/`; the release record, documents, tests and the suite's scripts are not. Patterns are read as Docker reads them, and an allowlist rule the guard cannot read stops it. On fixture trees with a fake Git, a `VERSION` that names no published PubDex release passes without Git, the record commit of a published one passes, and a changed or untracked shipped file fails and is listed; a missing commit, a directory that is no checkout and a failing comparison stop the guard with a message. The command line runs with a stub `git` on `PATH` and without `git`. `tests/test_config_dotenv.py` pins the opt-out itself on a `.env` file in a temporary directory: without it the file fills only missing values, with it nothing is read, also at import time.
+- `tests/test_version_guard.py` checks what `check_version_guard.py` counts as shipped on the checkout: every file the Dockerfiles copy from the build context and every file each allowlist rule matches, found independently with `pathlib`'s glob, is shipped, and so are both Dockerfiles, both allowlists, `build_image.sh`, `lib/release_identity.sh` and `charts/pubdex/`; the release record, documents, tests and the suite's scripts are not. Patterns are read as Docker reads them, and an allowlist rule the guard cannot read stops it. On fixture trees with a fake Git, a `VERSION` that names no published PubDex release passes without Git, a commit that adds a published one's record passes, and a changed or untracked shipped file fails and is listed; a missing commit, a directory that is no checkout and a failing comparison stop the guard with a message. The command line runs with a stub `git` on `PATH` and without `git`. `tests/test_config_dotenv.py` pins the opt-out itself on a `.env` file in a temporary directory: without it the file fills only missing values, with it nothing is read, also at import time.
 - `tests/test_secrets_and_local_config.py` pins `../check_secrets_and_local_config.py`: each rule on synthetic positives assembled at run time; literal values that merely contain a `$` or start with a bracket, single-quoted shell text and URL passwords that are only partly references; Python constants at module level, in a class, annotated, as attributes or as bytes; Python literals passed as keyword arguments (also over several lines), stored as dictionary entries, written as literal-only f-strings, concatenations, `or` operands, conditional branches, parameter defaults, subscript targets, tuple unpacking or `:=` targets, assigned inside one-line `if`, `class`, `def` and `for` statements or after a semicolon, and given as the fallback of an environment or mapping lookup — each against a safe counterpart that obtains its value elsewhere; the literal fallbacks and alternate values of shell references (`${NAME:-value}`, `${NAME:=value}`, `${NAME-value}`, `${NAME:+value}`, nested) in scripts, env files, Compose files and URL passwords, next to empty, placeholder, command, reference, error-message and pattern-removal forms that stay accepted; runtime compositions such as `smoke-$RUN_ID` reported in Python strings, env files, YAML and JSON, where nothing expands them, while Python's whole-value placeholders stay accepted; the documented placeholders and the runtime compositions of shell code; the false-positive boundaries (Python expressions, comments, composed f-strings and docstrings, names that merely contain a secret word, URLs without a password, relative paths, DOIs and version numbers); the report format that never shows a matched value, deterministic output, the exit statuses, and that the candidate set comes from the publishable file list, with ignored and deleted files never read. For a commit range it runs the checker against a stub `git` that answers from a synthetic commit graph in Git's own output formats: a credential committed and removed again, or replaced by a placeholder, is reported in the commit that added it although the tree is clean; clean commits pass and are counted; commits the base contains are not read again; a path or link a commit adds is checked like a file; a merge is checked for what it changes itself, and nothing is reported twice; without a base, or with one the clone lacks, every reachable commit is read; a shallow clone, a missing object, an unknown head, a failing `git` and unreadable output each end the check with status 2, never with a pass, while tree findings are still reported; and an accepted finding covers its published commit alone. A last test reads this checkout's own `HEAD` with the real `git`, read-only, to prove that the parsers read what Git prints. It also proves that the checker and its own test corpus hold no finding.
 - `tests/test_attribution_rules_cli.py` pins the command semantics of `people_pubs.sync.attribution_rules` offline: incompatible command/option combinations are rejected before a connection is opened, `--dry-run` never commits or refreshes, `recompute` never changes rules, `list` is read-only, and `--refresh-only` belongs to `recompute` alone.
 - `tests/test_operator_bundles.py` runs `RunAllDayly.sh` and `RunAllWeekly.sh` against stub runners and proves one failing job does not stop the later ones while the bundle still exits non-zero; it also pins the retained job lists.
@@ -917,6 +917,33 @@ each has the tests listed above:
   real service process answers `--live`; readiness against a database is
   left to the integration tests, since the network guard refuses any
   database connection offline.
+- Version 1 of the read API ([`../API.md`](../API.md)) is covered in
+  stages 1 and 5. Offline, `tests/test_api_app.py` serves every `/v1/`
+  route from a stand-in source: the shapes, paging, each filter and its
+  refusals, the order in which parameters are checked, every error code
+  and its fixed message, HEAD, exact paths, and `/v0/` not found.
+  `tests/test_api_openapi.py` checks `people_pubs/api/openapi.json`
+  against the service: the document's structure and references, every
+  route, parameter, limit and error code of the code documented, the
+  served document equal to the shipped file, and real responses validated
+  against its schemas (with `jsonschema`, a development dependency only).
+  `tests/test_field_provenance.py` covers the field-provenance helpers and
+  what every writer records, and `tests/test_examples.py` checks the
+  example clients without running them: standard-library imports, the
+  Python and POSIX shell they need. On the disposable database,
+  `tests/integration/test_field_provenance_integration.py` shows the
+  writers' records and that a value changed without one leaves the field's
+  source unknown; `tests/integration/test_api_v1_snapshots_integration.py`
+  the four serving snapshots of schema change `0008` on an invented
+  dataset — every column, internal authors through duplicates, sources,
+  field provenance, coverage against `source_coverage_report --summary`,
+  and the refresh of all six together; `tests/integration/test_api_integration.py`
+  every route through the service as `app_readonly`, the OpenAPI document
+  included, with every response validated against it; and
+  `tests/integration/test_examples_integration.py` runs `examples/curl.sh`
+  and `examples/person_publications.py` against the read service process
+  on 127.0.0.1 (the network guard's `serving_locally`), checking every
+  answer and CSV row and their failures.
 - The application image and the Compose deployment are covered offline by
   their files and scripts, run for real against stubs. `tests/test_password_files.py`
   pins the one password-file format of the read service, the ingestion
@@ -1355,8 +1382,9 @@ the database.
   each file of `/opt/pubdex/init` in the published 0.1.0 application image
   and fails when `DB/init/` differs in any file, an added or a removed one
   included; it also checks that every file of `DB/schema/` follows the rules
-  and that the changes of 0.2.0 and 0.3.0 only add, by the compatibility
-  heuristic, those of 0.3.0 after those of 0.2.0.
+  and that the changes of 0.2.0, 0.3.0 and 0.4.0 only add, by the
+  compatibility heuristic, those of each release after those of the one
+  before it.
   `tests/test_schema_runner.py` covers the rest without a server: how a file
   is read and when it is refused, how statements are split, the heuristic,
   how a database is placed and every refusal, the order of the changes, the
@@ -1493,13 +1521,19 @@ that fails:
    networks have to be internal, and an ingestion container may have no
    usable default route.
 4. **HTTP on an empty database.** `GET /livez` 200, `GET /readyz` 200, and an
-   empty first page from `GET /v0/publications`.
+   empty first page from `GET /v1/publications`.
 5. **A small ingest, and what the service makes of it.** An ingestion
    container connects as `app_writer`; `docker compose run --rm demo` imports
    the bundled roster, ingests the bundled ORCID and Crossref payloads, adds
    the attribution rule and refreshes the snapshots, as `app_writer`. Then
-   `GET /v0/publications` has to serve `10.5555/pubdex-fixture-001` with
-   exactly the export's fields and their expected values, the database has
+   `GET /v1/publications` has to serve `10.5555/pubdex-fixture-001` with
+   exactly version 1's fields and their expected values — its internal
+   author Ada Example, its sources `crossref` and `orcid`, each stamped with
+   the image's transform version, and the title, year and venue from
+   `crossref` — `GET /v1/people` the roster's two internal people,
+   `GET /v1/people/{id}` Ada Example with the roster's ORCID iD, and
+   `GET /v1/coverage` the one publication from `crossref` and `orcid`; the
+   database has
    to hold its cumulative provenance — `crossref+orcid`, and both sources'
    entries in `source_provenance` stamped with the image's transform version
    — read as `app_readonly` through PostgreSQL's socket in its container,
@@ -1589,7 +1623,7 @@ fails:
    127.0.0.1 at the configured port alone, PostgreSQL on no host port;
    PostgreSQL's networks have to be ordinary ones, and an ingestion container
    has to have a default route — the topology of a deployment, not of stage
-   6; `GET /livez`, `/readyz` and `/v0/publications` on that port answer 200,
+   6; `GET /livez`, `/readyz` and `/v1/publications` on that port answer 200,
    the list empty.
 4. **A private roster on standard input.** A synthetic roster of three
    people with checksum-valid iDs and UTF-8 names, one of them the person
@@ -1608,11 +1642,12 @@ fails:
 5. **Ingestion, refresh, read service, export.** `attribution_rules set`
    configures the payloads' institute before any ingestion, with an empty
    refresh; `people_pubs.sync.fixture_demo` has to ingest the ORCID and then
-   the Crossref payload for the roster's person; `GET /v0/publications` has
+   the Crossref payload for the roster's person; `GET /v1/publications` has
    to serve the empty snapshot still; after the documented refresh,
    `attribution_rules recompute --refresh-only`, it has to serve
-   `10.5555/pubdex-fixture-001` with its expected fields and the roster's
-   name as its internal author; and the documented export, `docker compose
+   `10.5555/pubdex-fixture-001` with its expected fields, the roster's
+   name as its internal author, its sources `crossref` and `orcid` and the
+   title, year and venue from `crossref`; and the documented export, `docker compose
    run --rm -T ingest python -m people_pubs.sync.export_publications >
    publications.csv`, has to write exactly the header and that row, UTF-8,
    to standard output, its log line to standard error. Then `docker compose
@@ -1896,8 +1931,9 @@ Evaluation mode, release `pubdex` in namespace `pubdex`:
 7. checks that every pod runs the published image by its digest and that
    the database's record of schema changes is the preceding release's
    (none for 0.1.0, which ships no schema change), reads
-   `GET /v0/publications` through `kubectl port-forward` on 127.0.0.1, field
-   by field as stage 6 does, and `/readyz`, finds the port forward in what
+   the list of publications through `kubectl port-forward` on 127.0.0.1 —
+   `/v0/publications` for a release up to 0.3.0, `/v1/publications` from
+   0.4.0 on — field by field, and `/readyz`, finds the port forward in what
    `helm get notes` prints, then runs `helm test`;
 8. upgrades to this checkout's chart and the images under test, with
    another log level in the ConfigMap and two read-service replicas, and
@@ -1911,7 +1947,7 @@ Evaluation mode, release `pubdex` in namespace `pubdex`:
 9. rolls back to revision 1, with the same checks; the record of schema
    changes is unchanged, revision 2's schema upgrade Job is gone with its
    revision, revision 1's own schema upgrade Job, where the preceding
-   release's chart has one, as 0.2.0's has, runs again and finds nothing to
+   release's chart has one, as 0.3.0's has, runs again and finds nothing to
    do, and the preceding release's images serve the publication on this
    checkout's schema. It finds the rollback as revision 3 in the
    release's history, and revision 1's values, both published images by
@@ -2077,7 +2113,7 @@ namespace `pubdex-external`, on the same server:
     reports revision 2 as `failed` and `helm history` revision 1 still
     `deployed`. B1's read service pod runs and is not ready: its events show
     the readiness probe failing with 503, its `/readyz` and
-    `/v0/publications` answer 503 with the reason `schema_upgrade_required`
+    `/v1/publications` answer 503 with the reason `schema_upgrade_required`
     and the message that names B1's schema change and the schema upgrade's
     command, and its log names them too. A's pod is the same, ready, and
     serves the publication, and the record of schema changes is unchanged;
@@ -2322,9 +2358,12 @@ brings the database to the schema of the images in use. Then:
 
 1. **A to B1.** A on empty volumes; `docker compose run --rm demo`; the
    publication served over HTTP, every row stamped with A's transform
-   version. A backup with the command of `DEPLOYMENT.md`, *Backup and
-   restore*. The switch to B1: its schema upgrade applies the one schema
-   change it adds and records it as backward compatible, and B1 is ready
+   version, and the read API's four serving snapshots populated, holding
+   the publication with its internal author, its two sources and the source
+   of each of its title, year and venue. A backup with the command of
+   `DEPLOYMENT.md`, *Backup and restore*. The switch to B1: its schema
+   upgrade applies the one schema change it adds and records it as
+   backward compatible, and B1 is ready
    and serves the publication. The demonstration's payloads ingested again:
    every row carries B1's transform version.
 2. **The image rollback to A.** The schema stays: A's schema upgrade
@@ -2343,7 +2382,7 @@ brings the database to the schema of the images in use. Then:
    upgrade exits 1 with its refusal in `docker compose logs schema-upgrade`,
    so `docker compose up --wait` fails and the read service does not start.
    Started alone (`--no-deps`), the read service answers `/readyz` and
-   `/v0/publications` with 503 and the reason `schema_not_supported`, naming
+   `/v1/publications` with 503 and the reason `schema_not_supported`, naming
    the change, and `/livez` with 200; an ingestion command exits 1 with the
    message and writes nothing.
 5. **The rollback by restore.** `docker compose down --volumes`, then the
@@ -2358,9 +2397,11 @@ brings the database to the schema of the images in use. Then:
    without credentials when Docker lacks them, with the `compose.yaml` its
    application image carries; the demonstration, its rows stamped with the
    transform version its record names; a backup; the switch to A, whose
-   schema upgrade applies A's schema changes to that database; and the
-   image rollback to the published images, which serve the publication on
-   the upgraded schema.
+   schema upgrade applies A's schema changes to that database and creates
+   the read API's serving snapshots with their data, the publication with
+   its internal author and every field's source unknown; and the image
+   rollback to the published images, which serve the publication on the
+   upgraded schema and leave the read API's snapshots in place.
 
 Every step but the reads — HTTP requests, the verification query, the
 record of schema changes and the rows' transform versions read as the
@@ -2394,11 +2435,13 @@ alike, and run one of the block's commands; and that every `docker`
 command of the block is one those steps run, word for word and in order,
 the run's own options allowed between the words.
 
-For PubDex 0.3.0 step 6 runs twice, from the preceding release, 0.2.0,
-and from the floor, 0.1.0; while the floor is the preceding release, as
-for 0.2.0, it runs once. With Docker's build cache warm and the published
-images present, the stage took about 130 seconds for 0.2.0 on the machine
-of its local record, and 165 to 230 seconds for 0.3.0. Not covered: an
+For PubDex 0.4.0 step 6 runs twice, from the preceding release, 0.3.0,
+and from the floor, 0.1.0, and the stage took 168 seconds on the machine
+of its local record. For 0.3.0 step 6 ran from 0.2.0 and from 0.1.0;
+while the floor is the preceding release, as for 0.2.0, it runs once.
+With Docker's build cache warm and the published images present, the
+stage took about 130 seconds for 0.2.0 on the machine of its local
+record, and 165 to 230 seconds for 0.3.0. Not covered: an
 upgrade from a PubDex release between the floor and the preceding one, a
 rollback to a PubDex release other than the one upgraded from, which is not
 supported, and a rollback by restore after an upgrade from a published

@@ -48,7 +48,9 @@
 #   - The container lifecycle is shared with the other Docker-backed scripts
 #     through lib/disposable_postgres.sh.
 #
-# Needs the PostgreSQL client (psql) on PATH for the date-policy query test.
+# Needs the PostgreSQL client (psql) on PATH for the date-policy query test,
+# and curl for the example client examples/curl.sh, which a test runs
+# against the read service on loopback.
 #
 #   ./run_disposable_integration.sh                  # the complete suite
 #   ./run_disposable_integration.sh -k attribution   # pytest arguments for the main run
@@ -94,6 +96,10 @@ if ! docker info >/dev/null 2>&1; then
 fi
 if ! command -v psql >/dev/null 2>&1; then
   echo "ERROR: psql was not found on PATH; the date-policy query test needs the PostgreSQL client." >&2
+  exit 1
+fi
+if ! command -v curl >/dev/null 2>&1; then
+  echo "ERROR: curl was not found on PATH; the test of the example client examples/curl.sh needs it." >&2
   exit 1
 fi
 RESOURCE_PREFIX="pubdex-integration-"

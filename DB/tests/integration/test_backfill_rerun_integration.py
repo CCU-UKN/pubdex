@@ -21,7 +21,10 @@ Two kinds of test, kept apart on purpose:
   payloads and envelope hashes are kept, and the authorships and name aliases
   are written; a forced rerun with identical input changes no identity, count
   or stored value -- only fetch timestamps may move -- and an unforced rerun
-  selects nothing and sends no request.
+  selects nothing and sends no request. Field provenance: a value the
+  provider supplies is recorded as the provider's, a value it passes back
+  keeps its entry, and a forced rerun of a record without field provenance,
+  as records written before it existed, records the provider's fields again.
 - Characterization tests, marked `characterization`, pin the current field
   precedence without approving it: a title or year the provider supplies
   replaces a stored value even when a source that
@@ -133,9 +136,11 @@ def seeded():
         trusted = upsert_publication(conn, {
             "doi": trusted_doi, "title": f"Crossref title {slug}", "year": 2023,
             "venue": "Crossref Journal of Record", "raw_crossref_json": crossref_payload,
+            "field_source": "crossref",
         })
         gap = upsert_publication(conn, {
             "doi": gap_doi, "title": f"ORCID title {slug}", "raw_orcid_json": orcid_payload,
+            "field_source": "orcid",
         })
     rows = {
         "slug": slug, "person_id": person_id, "trusted": trusted, "gap": gap,
@@ -151,6 +156,15 @@ def seeded():
             cur.execute("DELETE FROM app.people WHERE person_id = %s", (person_id,))
 
 
+#: The source of each field, served only while the recorded value equals the
+#: stored one (schema change 0007).
+SERVED_SOURCES = ", ".join(
+    f"CASE WHEN field_provenance->'{f}'->'value' = to_jsonb({f}) "
+    f"THEN field_provenance->'{f}'->>'source' END AS {f}_source"
+    for f in ("title", "year", "venue")
+)
+
+
 def _snapshot(seeded: dict, run_key: str) -> dict:
     """Everything the importers write for the seeded rows, without the fetch
     timestamps a rerun is allowed to move."""
@@ -158,13 +172,15 @@ def _snapshot(seeded: dict, run_key: str) -> dict:
     with _connect() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT pub_id, doi, title, year, venue, is_preprint, source_of_truth, raw_json, source_provenance
+            SELECT pub_id, doi, title, year, venue, is_preprint, source_of_truth, raw_json, source_provenance,
+                   field_provenance, {SERVED_SOURCES}
             FROM biblio.publications WHERE pub_id = ANY(%s) ORDER BY pub_id
-            """,
+            """.replace("{SERVED_SOURCES}", SERVED_SOURCES),
             (pub_ids,),
         )
         pubs = []
         for row in cur.fetchall():
+            row["served"] = {field: row.pop(f"{field}_source") for field in ("title", "year", "venue")}
             raw = row.pop("raw_json") or {}
             assert set(raw.get(run_key) or {}) <= {"at"}, "the run record holds a timestamp only"
             row["raw_json"] = {key: value for key, value in raw.items() if key != run_key}
@@ -216,7 +232,7 @@ def _assert_preserved_and_cumulative(first: dict, seeded: dict, token: str, raw_
     return trusted, gap
 
 
-def _rerun(run, seeded: dict, providers: Providers, first: dict, run_key: str) -> None:
+def _rerun(run, seeded: dict, providers: Providers, first: dict, run_key: str, token: str) -> None:
     run(force=True)
     forced = _snapshot(seeded, run_key)
     assert forced == first, "a forced rerun with identical input changes nothing"
@@ -224,6 +240,19 @@ def _rerun(run, seeded: dict, providers: Providers, first: dict, run_key: str) -
     run(force=False)
     assert len(providers.requests) == before, "an unforced rerun selects nothing to enrich"
     assert _snapshot(seeded, run_key) == first
+
+    # A record without field provenance, as one written before it existed: a
+    # forced rerun records the provider as the source of every field the
+    # provider supplies, and of no other.
+    with _connect() as conn:
+        conn.execute("UPDATE biblio.publications SET field_provenance = NULL WHERE pub_id = ANY(%s)",
+                      ([seeded["trusted"], seeded["gap"]],))
+    run(force=True)
+    again = _snapshot(seeded, run_key)
+    for was, now in zip(first["pubs"], again["pubs"]):
+        assert now["served"] == {f: (token if source == token else None) for f, source in was["served"].items()}
+        assert {f: e["source"] for f, e in (now["field_provenance"] or {}).items()} == {
+            f: token for f, source in was["served"].items() if source == token}
 
 
 
@@ -277,6 +306,10 @@ def test_datacite_backfill_first_import_and_rerun(seeded: dict, providers: Provi
     # ORCID); what DataCite does not supply stays as it was.
     assert (gap["title"], gap["year"], gap["venue"]) == (DATACITE_TITLE, 2024, "Journal of Synthetic Data Reports")
     assert trusted["venue"] == "Crossref Journal of Record"
+    # Field provenance: what DataCite supplied is DataCite's; the venue it
+    # does not supply is passed back and keeps Crossref's entry.
+    assert gap["served"] == {"title": "datacite", "year": "datacite", "venue": "datacite"}
+    assert trusted["served"]["venue"] == "crossref"
     assert trusted["raw_json"]["datacite"] == providers.datacite[seeded["trusted_doi"]]
 
     # Both fixture creators carry an affiliation, so both become authorships;
@@ -294,7 +327,7 @@ def test_datacite_backfill_first_import_and_rerun(seeded: dict, providers: Provi
     assert first["aliases"] and all(a["alias_sources"] == ["datacite.author_name"] for a in first["aliases"])
     assert {a["alias_name"] for a in first["aliases"]} >= {"Carberry, Josiah"}
 
-    _rerun(run, seeded, providers, first, "datacite_backfill")
+    _rerun(run, seeded, providers, first, "datacite_backfill", "datacite")
 
 
 @pytest.mark.characterization
@@ -306,6 +339,7 @@ def test_datacite_backfill_replaces_values_crossref_supplied(seeded: dict, provi
     trusted = _row(_snapshot(seeded, "datacite_backfill"), seeded["trusted"])
     assert "crossref" in trusted["source_of_truth"].split("+")
     assert (trusted["title"], trusted["year"]) == (DATACITE_TITLE, 2024)
+    assert (trusted["served"]["title"], trusted["served"]["year"]) == ("datacite", "datacite")
 
 
 # --------------------------------------------------------------------------- #
@@ -348,6 +382,8 @@ def test_semantic_scholar_backfill_first_import_and_rerun(seeded: dict, provider
     # Semantic Scholar ranks above ORCID.
     assert (gap["title"], gap["year"], gap["venue"]) == (SEMANTIC_TITLE, 2024, "J. Synthetic Metadata")
     assert trusted["venue"] == "Crossref Journal of Record"
+    assert gap["served"] == {"title": "semantic", "year": "semantic", "venue": "semantic"}
+    assert trusted["served"]["venue"] == "crossref"
 
     # Only the first fixture author has an affiliation, and only authors with
     # one are written.
@@ -359,7 +395,7 @@ def test_semantic_scholar_backfill_first_import_and_rerun(seeded: dict, provider
         assert rows[0]["is_internal_at_ingest"] is True and rows[0]["affiliations"]
     assert first["aliases"] and all(a["alias_sources"] == ["semantic.author_name"] for a in first["aliases"])
 
-    _rerun(run, seeded, providers, first, "semantic_backfill")
+    _rerun(run, seeded, providers, first, "semantic_backfill", "semantic")
 
 
 @pytest.mark.characterization
@@ -371,6 +407,7 @@ def test_semantic_scholar_backfill_replaces_values_crossref_supplied(seeded: dic
     trusted = _row(_snapshot(seeded, "semantic_backfill"), seeded["trusted"])
     assert "crossref" in trusted["source_of_truth"].split("+")
     assert (trusted["title"], trusted["year"]) == (SEMANTIC_TITLE, 2024)
+    assert (trusted["served"]["title"], trusted["served"]["year"]) == ("semantic", "semantic")
 
 
 # --------------------------------------------------------------------------- #
@@ -413,11 +450,13 @@ def test_dblp_backfill_first_import_and_rerun(seeded: dict, providers: Providers
     # does not supply stays. Which title wins is characterised below.
     assert (gap["year"], gap["venue"]) == (2024, "Journal of Synthetic Metadata")
     assert trusted["venue"] == "Crossref Journal of Record"
+    assert (gap["served"]["year"], gap["served"]["venue"]) == ("dblp", "dblp")
+    assert trusted["served"]["venue"] == "crossref"
     # DBLP author records carry no affiliation, so no authorship and no alias
     # is written even with the refresh requested.
     assert first["authorships"] == [] and first["aliases"] == []
 
-    _rerun(run, seeded, providers, first, "dblp_backfill")
+    _rerun(run, seeded, providers, first, "dblp_backfill", "dblp")
 
 
 @pytest.mark.characterization
@@ -430,3 +469,4 @@ def test_dblp_backfill_replaces_values_crossref_and_orcid_supplied(seeded: dict,
     trusted, gap = _row(snapshot, seeded["trusted"]), _row(snapshot, seeded["gap"])
     assert (trusted["title"], trusted["year"]) == (DBLP_TITLE, 2024)
     assert gap["title"] == DBLP_TITLE
+    assert (trusted["served"]["title"], trusted["served"]["year"], gap["served"]["title"]) == ("dblp",) * 3

@@ -112,24 +112,37 @@ def _iter_csv_rows(path: str) -> Iterable[Dict[str, str]]:
             yield {k.strip().strip('"'): (v or "").strip() for k, v in row.items() if k is not None}
 
 
-def _best_title(cr_msg: Optional[Mapping[str, Any]], csv_title: str) -> str:
+def _crossref_text(cr_msg: Optional[Mapping[str, Any]], key: str) -> Optional[str]:
+    """Crossref's value of key (title, container-title), or None when Crossref
+    states none; the best value then comes from the CSV."""
     if cr_msg:
-        t = cr_msg.get("title")
+        t = cr_msg.get(key)
         if isinstance(t, list) and t and t[0]:
             return str(t[0]).strip()
         if isinstance(t, str) and t.strip():
             return t.strip()
-    return (csv_title or "").strip()
+    return None
+
+
+def _best_title(cr_msg: Optional[Mapping[str, Any]], csv_title: str) -> str:
+    title = _crossref_text(cr_msg, "title")
+    return title if title is not None else (csv_title or "").strip()
 
 
 def _best_venue(cr_msg: Optional[Mapping[str, Any]], csv_venue: str) -> str:
-    if cr_msg:
-        ct = cr_msg.get("container-title")
-        if isinstance(ct, list) and ct and ct[0]:
-            return str(ct[0]).strip()
-        if isinstance(ct, str) and ct.strip():
-            return ct.strip()
-    return (csv_venue or "").strip()
+    venue = _crossref_text(cr_msg, "container-title")
+    return venue if venue is not None else (csv_venue or "").strip()
+
+
+def _field_sources(cr_msg: Optional[Mapping[str, Any]]) -> Dict[str, str]:
+    """Per field, the source family of the value _best_title, _best_venue and
+    the publication date give: Crossref where Crossref supplied it, else the
+    CSV (manual)."""
+    return {
+        "title": "crossref" if _crossref_text(cr_msg, "title") is not None else "manual",
+        "year": "crossref" if pick_publication_date(cr_msg or {}, fallback_year=None) else "manual",
+        "venue": "crossref" if _crossref_text(cr_msg, "container-title") is not None else "manual",
+    }
 
 def _pick_best_title_match(
     items: List[Dict[str, Any]],
@@ -437,6 +450,7 @@ def run_manual_csv_doi_scan(
                             "raw_scholar_json": None,
                             "is_preprint": bool(is_preprint),
                             "source_of_truth": sot,
+                            "field_sources": _field_sources(cr_msg),
                         },
                         dry_run=False,
                     )

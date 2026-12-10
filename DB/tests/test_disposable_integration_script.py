@@ -243,6 +243,7 @@ class Fake:
         self.bindir = tmp_path / "bin"
         _executable(self.bindir / "docker", STUB_DOCKER)
         _executable(self.bindir / "psql", "#!/bin/sh\nexit 0\n")
+        _executable(self.bindir / "curl", "#!/bin/sh\nexit 0\n")
         # Records how `env` is called, then behaves as env: a launcher of the
         # form `env -i NAME=value ...` would show its values here.
         self.env_log = tmp_path / "env.log"
@@ -713,4 +714,23 @@ def test_prerequisites_are_checked_before_anything_is_created(tmp_path: Path) ->
     shutil.rmtree(fake.db.parent / ".venv")
     proc = fake.run()
     assert proc.returncode == 1 and "./setup_venv.sh" in proc.stderr
+    assert fake.argvs() == [["info"]], "nothing but the daemon probe ever reached Docker"
+
+
+@pytest.mark.parametrize("missing, message", [
+    ("psql", "psql was not found on PATH; the date-policy query test needs the PostgreSQL client."),
+    ("curl", "curl was not found on PATH; the test of the example client examples/curl.sh needs it."),
+])
+def test_the_clients_the_tests_run_are_checked_before_anything_is_created(tmp_path: Path, missing: str,
+                                                                          message: str) -> None:
+    fake = Fake(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("dirname", "env", "bash", "mkdir"):
+        os.symlink(shutil.which(name), tools / name)
+    for name in ("docker", "psql", "curl"):
+        if name != missing:
+            os.symlink(fake.bindir / name, tools / name)
+    proc = fake.run(env=dict(fake.env, PATH=str(tools)))
+    assert proc.returncode == 1 and f"ERROR: {message}" in proc.stderr, proc.stderr
     assert fake.argvs() == [["info"]], "nothing but the daemon probe ever reached Docker"

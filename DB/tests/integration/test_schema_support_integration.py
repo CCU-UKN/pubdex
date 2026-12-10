@@ -37,7 +37,7 @@ def test_read_service_and_ingestion_on_each_schema(databases, template, state, a
     if state.startswith("ahead"):
         compatible = state == "ahead-compatible"
         body = ("CREATE TABLE app.schema_support_probe (value text);" if compatible else
-                "ALTER MATERIALIZED VIEW biblio.publications_canon_web RENAME COLUMN title TO support_probe_title;")
+                "ALTER MATERIALIZED VIEW biblio.api_v1_publications RENAME COLUMN title TO support_probe_title;")
         changes = _changes(tmp_path, {f"{PROBE}.sql":
             f"-- Changes a support probe.\n-- backward-compatible: {'yes' if compatible else 'no'}\n{body}\n"})
         assert _run("upgrade", dsn, changes)[0] == 0
@@ -50,7 +50,7 @@ def test_read_service_and_ingestion_on_each_schema(databases, template, state, a
         app = create_app(source)
         assert get(app, "/livez").status_code == 200
         ready = get(app, "/readyz")
-        page = get(app, "/v0/publications")
+        page = get(app, "/v1/publications")
         assert ready.status_code == page.status_code == (200 if accepted else 503)
         if not accepted:
             reason = schema.SCHEMA_UPGRADE_REQUIRED if state == "behind" else schema.SCHEMA_NOT_SUPPORTED
@@ -109,7 +109,7 @@ def test_a_recorded_database_one_change_behind_is_refused(databases, template, m
     try:
         app = create_app(source)
         ready = get(app, "/readyz")
-        assert ready.status_code == get(app, "/v0/publications").status_code == 503
+        assert ready.status_code == get(app, "/v1/publications").status_code == 503
         assert f"schema version {LAST:04d}" in ready.json()["message"]
         assert f"supports {LAST + 1:04d}" in ready.json()["message"]
         assert get(app, "/livez").status_code == 200

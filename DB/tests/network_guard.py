@@ -7,19 +7,30 @@ installs this guard in the pytest process before any test module is imported,
 and tests/subprocess_guard/sitecustomize.py installs the same guard in every
 Python process the tests start with the test process's environment.
 
+One allowance on top: a test that starts a service of its own on loopback --
+the read service an example client is run against -- may let its processes
+reach it. serving_locally() adds the service's literal loopback address and
+port to the installed policy and to PEOPLE_PUBS_TEST_LOCAL_SERVICES, which the
+processes the test starts inherit; the variable holds a comma-separated list
+of 127.0.0.1:<port> or [::1]:<port> entries, and any other entry is refused
+when a guard is installed from it. tests/conftest.py removes the variable
+before it installs the guard, so only a test can set it, for the length of
+the test.
+
 What it refuses, by raising NetworkAccessRefused before anything is sent:
 
 - a connection, or a datagram, to any IPv4 or IPv6 address except the
-  disposable database's endpoint. A wrapper around socket.socket.connect and
-  connect_ex checks the address before a host name in it is resolved, and an
-  audit hook checks every socket connect and send again, so code that calls
-  the lower-level _socket methods directly is refused as well;
+  disposable database's endpoint and a test's local services. A wrapper
+  around socket.socket.connect and connect_ex checks the address before a
+  host name in it is resolved, and an audit hook checks every socket connect
+  and send again, so code that calls the lower-level _socket methods directly
+  is refused as well;
 - a host-name lookup (getaddrinfo, gethostbyname) of any name except
   localhost, this machine's own name and the database host, so not even a DNS
   query for a metadata provider leaves the machine;
 - a connection through psycopg's public entry points -- psycopg.connect,
   Connection.connect and AsyncConnection.connect -- to any server except the
-  disposable database. libpq opens its connections in C, out of sight of the
+  disposable database, a test's local services included. libpq opens its connections in C, out of sight of the
   socket module, so this check wraps those methods instead, checking the
   server libpq would reach before it is contacted. The wrapper is applied
   when psycopg is imported, so a process that never imports psycopg, or runs
@@ -53,6 +64,10 @@ import sys
 POLICY_VARIABLE = "PEOPLE_PUBS_TEST_NETWORK_GUARD"
 LOG_VARIABLE = "PEOPLE_PUBS_TEST_NETWORK_LOG"
 DATABASE_VARIABLES = ("PEOPLE_PUBS_INTEGRATION_DSN", "PEOPLE_DB_TEST_DSN")
+LOCAL_SERVICES_VARIABLE = "PEOPLE_PUBS_TEST_LOCAL_SERVICES"
+# The loopback addresses a local service may be named by, as an entry writes
+# them, and the address each stands for.
+_LOOPBACK = {"127.0.0.1": "127.0.0.1", "[::1]": "::1"}
 # Exit status of a process whose guard could not be set up or could not record
 # a refusal.
 GUARD_FAILURE_STATUS = 70
@@ -108,11 +123,34 @@ def database_endpoints(params: dict, environ: dict | None = None) -> list[tuple[
     return [(_host(h), p.strip() or "5432") for h, p in zip(hosts, ports)]
 
 
-class Policy:
-    """What the guard lets through: the database endpoints, nothing else."""
+def parse_local_services(text: str) -> list[tuple[str, int]]:
+    """The (address, port) pairs of a PEOPLE_PUBS_TEST_LOCAL_SERVICES value:
+    comma-separated 127.0.0.1:<port> or [::1]:<port> entries. Raises
+    ValueError on any other entry -- a host name, another address, a missing
+    or out-of-range port."""
+    services = []
+    for entry in text.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        host, colon, port = entry.rpartition(":")
+        if (not colon or host not in _LOOPBACK or not (port.isascii() and port.isdigit())
+                or not 0 < int(port) < 65536):
+            raise ValueError(
+                f"unreadable {LOCAL_SERVICES_VARIABLE} entry {entry!r}: "
+                "only 127.0.0.1:<port> and [::1]:<port> may be allowed"
+            )
+        services.append((_LOOPBACK[host], int(port)))
+    return services
 
-    def __init__(self, endpoints=()) -> None:
+
+class Policy:
+    """What the guard lets through: the database endpoints and a test's own
+    loopback services, nothing else."""
+
+    def __init__(self, endpoints=(), local_services=()) -> None:
         self.endpoints = {(_host(h), str(p)) for h, p in endpoints}
+        self.local_services = {(_host(h), int(p)) for h, p in local_services}
         self.names = {"localhost"}
         try:
             self.names.add(socket.gethostname().lower())
@@ -134,9 +172,18 @@ class Policy:
 
     def allows_address(self, host: object, port: object) -> bool:
         try:
-            return (_host(host), int(port)) in self.addresses  # type: ignore[arg-type]
+            address = (_host(host), int(port))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return False
+        return address in self.addresses or address in self.local_services
+
+    def with_local_services(self, local_services) -> "Policy":
+        """This policy, with these local services in place of its own."""
+        import copy
+
+        other = copy.copy(self)
+        other.local_services = {(_host(h), int(p)) for h, p in local_services}
+        return other
 
     def allows_lookup(self, host: object) -> bool:
         if host is None:
@@ -148,13 +195,17 @@ class Policy:
         return endpoint in self.endpoints
 
     def describe(self) -> str:
+        services = ", ".join(_show(host, port) for host, port in sorted(self.local_services))
         if not self.endpoints:
-            return "offline tests may not use the network"
+            text = "offline tests may not use the network"
+            return f"{text} except the test's own services on loopback ({services})" if services else text
         shown = ", ".join(_show(host, port) for host, port in sorted(self.endpoints))
-        return f"integration tests may reach only the disposable database ({shown})"
+        text = f"integration tests may reach only the disposable database ({shown})"
+        return f"{text} and the test's own services on loopback ({services})" if services else text
 
     def to_environment(self) -> str:
-        """One "host<TAB>port" line per endpoint; empty for the offline policy."""
+        """One "host<TAB>port" line per endpoint; empty for the offline policy.
+        The local services travel in PEOPLE_PUBS_TEST_LOCAL_SERVICES."""
         return "\n".join(f"{host}\t{port}" for host, port in sorted(self.endpoints))
 
 
@@ -361,22 +412,22 @@ def _guard_psycopg_when_imported() -> None:
         finder.guards.append(_guard_psycopg)
 
 
-def _new_policy(endpoints) -> Policy:
+def _new_policy(endpoints, local_services=()) -> Policy:
     """Builds a policy with the guard paused: resolving an allowed database
     host name is not a refusal of the policy being replaced."""
     global _policy
     previous, _policy = _policy, None
     try:
-        return Policy(endpoints)
+        return Policy(endpoints, local_services)
     finally:
         _policy = previous
 
 
-def install(endpoints=()) -> Policy:
+def install(endpoints=(), local_services=()) -> Policy:
     """Applies the policy to this process: sockets now, psycopg as soon as it
     is imported."""
     global _policy, _hook_added
-    new_policy = _new_policy(endpoints)
+    new_policy = _new_policy(endpoints, local_services)
     _policy = new_policy
     if not _hook_added:
         sys.addaudithook(_audit)
@@ -401,8 +452,9 @@ def endpoints_from_environment(environ: dict | None = None) -> list[tuple[str, s
 
 
 def install_from_environment() -> None:
-    """The guard for a child process, as the test process described it.
-    Raises on a description it cannot read, or without a refusal log."""
+    """The guard for a child process, as the test process described it, with
+    the local services the test allowed. Raises on a description or an
+    allowance it cannot read, or without a refusal log."""
     described = os.environ.get(POLICY_VARIABLE)
     if described is None:
         return
@@ -414,25 +466,60 @@ def install_from_environment() -> None:
         if not tab or not port.strip():
             raise ValueError(f"unreadable {POLICY_VARIABLE} entry {line!r}")
         endpoints.append((host, port))
-    install(endpoints)
+    install(endpoints, parse_local_services(os.environ.get(LOCAL_SERVICES_VARIABLE, "")))
 
 
 class using:
     """For tests of the guard itself: another policy for the duration of a
     with block, the installed one again afterwards."""
 
-    def __init__(self, endpoints) -> None:
+    def __init__(self, endpoints, local_services=()) -> None:
         self.endpoints = endpoints
+        self.local_services = local_services
 
     def __enter__(self) -> Policy:
         global _policy
         self.previous = _policy
-        _policy = _new_policy(self.endpoints)
+        _policy = _new_policy(self.endpoints, self.local_services)
         return _policy
 
     def __exit__(self, *exc_info) -> None:
         global _policy
         _policy = self.previous
+
+
+class serving_locally:
+    """For a test that starts a service of its own on loopback, such as the
+    read service an example client is run against: for the duration of a
+    with block, this process and every process it starts may connect to
+    127.0.0.1:<port> (or [::1]:<port>) besides what the installed policy
+    allows. The entry is added to PEOPLE_PUBS_TEST_LOCAL_SERVICES, which the
+    started processes inherit; the policy and the variable are restored
+    afterwards. Anything but a literal loopback address and a port is
+    refused."""
+
+    def __init__(self, port: int, address: str = "127.0.0.1") -> None:
+        self.entry = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+        parse_local_services(self.entry)
+
+    def __enter__(self) -> Policy:
+        global _policy
+        if _policy is None:
+            raise RuntimeError("no test network guard is installed")
+        self.previous_policy = _policy
+        self.previous_value = os.environ.get(LOCAL_SERVICES_VARIABLE)
+        value = ",".join(entry for entry in (self.previous_value, self.entry) if entry)
+        _policy = _policy.with_local_services(parse_local_services(value))
+        os.environ[LOCAL_SERVICES_VARIABLE] = value
+        return _policy
+
+    def __exit__(self, *exc_info) -> None:
+        global _policy
+        _policy = self.previous_policy
+        if self.previous_value is None:
+            os.environ.pop(LOCAL_SERVICES_VARIABLE, None)
+        else:
+            os.environ[LOCAL_SERVICES_VARIABLE] = self.previous_value
 
 
 # --------------------------------------------------------------------------

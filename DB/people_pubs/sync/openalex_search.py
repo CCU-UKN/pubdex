@@ -396,6 +396,7 @@ def run_openalex_search(
                             "raw_openalex_json": merged_raw,
                             "source_of_truth": sot,
                             "replace_source_of_truth": bool(rewrite_sot),
+                            "field_source": "openalex",
                         }
                         for field, value in publication_fields.items():
                             if value is not None:

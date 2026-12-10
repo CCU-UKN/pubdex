@@ -58,6 +58,7 @@ from people_pubs.sync.crossref_backfill import (
     merge_publications,
     merge_source_of_truth,
     title_similarity,
+    loser_field_provenance,
     update_publication_in_place,
     _clear_publication_doi,
 )
@@ -312,9 +313,12 @@ def backfill_one(
 
     stats.matched += 1
     doi = datacite_doi(entry) or pub.doi
-    title = datacite_title(entry) or pub.title
-    year = datacite_year(entry) or pub.year
-    venue = datacite_venue(entry) or pub.venue
+    source_values = {"title": datacite_title(entry), "year": datacite_year(entry), "venue": datacite_venue(entry)}
+    title = source_values["title"] or pub.title
+    year = source_values["year"] or pub.year
+    venue = source_values["venue"] or pub.venue
+    # The fields DataCite supplied; the others pass the row's own back.
+    supplied_fields = {name for name, value in source_values.items() if value}
 
     is_preprint = datacite_is_preprint(entry)
     if is_preprint is None:
@@ -353,6 +357,9 @@ def backfill_one(
                 raw_json_patch=raw_patch,
                 is_preprint=is_preprint,
                 dry_run=dry_run,
+                source="datacite",
+                supplied_fields=supplied_fields,
+                carried_provenance=loser_field_provenance(conn, pub, winner, dry_run=dry_run),
             )
             stats.updated += 1
             stats.merged += 1
@@ -390,6 +397,8 @@ def backfill_one(
         raw_json_patch=raw_patch,
         is_preprint=is_preprint,
         dry_run=dry_run,
+        source="datacite",
+        supplied_fields=supplied_fields,
     )
     stats.updated += 1
     _record_pub_changes(

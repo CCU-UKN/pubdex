@@ -1,6 +1,8 @@
 """Disposable-DB coverage for the biblio.publications_canon_web materialized
-snapshot (TESTING_STRATEGY priority scenario): CONCURRENTLY refresh publishes
-new canon rows, and a failed refresh leaves the prior populated snapshot
+snapshot (TESTING_STRATEGY priority scenario): the refresh of the serving
+snapshots, biblio.refresh_serving_snapshots(), publishes new canon rows in
+publications_canon_web and in the read API's api_v1_publications, which is
+built from it, and a failed refresh leaves both prior populated snapshots
 readable.
 """
 from __future__ import annotations
@@ -18,6 +20,7 @@ from people_pubs.db.publications import upsert_publication
 pytestmark = pytest.mark.integration
 
 MATVIEW = "biblio.publications_canon_web"
+API_V1 = "biblio.api_v1_publications"
 _ATTRIBUTION_TERM = "Institute for Example Studies"
 
 
@@ -33,13 +36,18 @@ def _connect() -> psycopg.Connection:
 
 
 def _refresh(conn: psycopg.Connection) -> None:
-    conn.execute(f"REFRESH MATERIALIZED VIEW CONCURRENTLY {MATVIEW}")
+    conn.execute("SELECT biblio.refresh_serving_snapshots()")
 
 
 def _snapshot_dois(conn: psycopg.Connection, dois: list[str]) -> list[str]:
-    with conn.cursor() as cur:
-        cur.execute(f"SELECT doi FROM {MATVIEW} WHERE doi = ANY(%s) ORDER BY doi", (dois,))
-        return [r["doi"] for r in cur.fetchall()]
+    """The DOIs publications_canon_web holds, once checked against api_v1_publications."""
+    found = []
+    for snapshot in (MATVIEW, API_V1):
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT doi FROM {snapshot} WHERE doi = ANY(%s) ORDER BY doi", (dois,))
+            found.append([r["doi"] for r in cur.fetchall()])
+    assert found[0] == found[1], f"{MATVIEW} and {API_V1} hold different publications: {found}"
+    return found[0]
 
 
 def test_concurrent_refresh_publishes_and_failed_refresh_keeps_prior_snapshot() -> None:

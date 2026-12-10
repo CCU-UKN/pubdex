@@ -96,8 +96,11 @@
 #      demonstration's post-install Job has to complete;
 #   7. checks that every pod runs the published image by its digest and that
 #      the database's record of schema changes is the preceding release's,
-#      reads GET /v0/publications through kubectl port-forward on 127.0.0.1
-#      and a port kubectl picks, field by field, and /readyz; runs helm test;
+#      reads the list of publications through kubectl port-forward on
+#      127.0.0.1 and a port kubectl picks, field by field, and /readyz; runs
+#      helm test. The list is the one of the PubDex release whose chart is
+#      deployed: GET /v0/publications for PubDex 0.1.0 to 0.3.0, GET
+#      /v1/publications for this checkout's chart and its test releases;
 #   8. upgrades to this checkout's chart and the images under test with
 #      changed values -- the log level in the ConfigMap and two API replicas
 #      -- with --wait-for-jobs, and checks that the schema upgrade's Job of
@@ -232,7 +235,7 @@
 #      ready. helm upgrade has to fail at that timeout; helm status and helm
 #      history show revision 2 failed and revision 1 deployed; the pod's
 #      events show its readiness probe failing, its /readyz and
-#      /v0/publications answer 503 with the reason schema_upgrade_required
+#      /v1/publications answer 503 with the reason schema_upgrade_required
 #      and the message naming B1's schema change and the command, and its
 #      log names them too. A's pod is the same, ready, and serves the
 #      publication; the record of schema changes is unchanged;
@@ -1402,8 +1405,13 @@ rollback_schema_job() {
 }
 
 PUB_ID=""
-publication_check() {  # publication_check <page file>: the demonstration's item, or a failure
-  isolated "$PY" -I - "$1" "$DEMO_DOI" <<'PY'
+# publication_check <page file> <path>: the demonstration's item of a page of
+# the list at path, /v0/publications or /v1/publications, as that version of
+# the read API serves it, or a failure; prints its id. Whether a field's
+# source is known depends on the release that ingested the demonstration,
+# so v1's field provenance is checked for its fields alone.
+publication_check() {
+  isolated "$PY" -I - "$1" "$DEMO_DOI" "$2" <<'PY'
 import json, sys
 page = json.load(open(sys.argv[1], encoding="utf-8"))
 items = [item for item in page["items"] if item["doi"] == sys.argv[2]]
@@ -1413,13 +1421,21 @@ expected = {
     "title": "Synthetic Collective Behaviour Paper",
     "year": 2024,
     "venue": "Journal of Synthetic Metadata",
-    "internal_authors": "Ada Example",
 }
-assert list(item) == ["pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors"], list(item)
-assert {key: item[key] for key in expected} == expected, item
-assert set(item["source_of_truth"].split("+")) == {"crossref", "orcid"}, item["source_of_truth"]
-assert isinstance(item["pub_id"], int) and page["next_after"] is None, page
-print(item["pub_id"])
+assert {key: item.get(key) for key in expected} == expected, item
+if sys.argv[3] == "/v0/publications":
+    assert list(item) == ["pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors"], list(item)
+    assert item["internal_authors"] == "Ada Example", item
+    assert set(item["source_of_truth"].split("+")) == {"crossref", "orcid"}, item["source_of_truth"]
+    item_id = item["pub_id"]
+else:
+    assert list(item) == ["id", "doi", "title", "year", "venue", "internal_authors", "sources", "field_provenance"], list(item)
+    assert [author["display_name"] for author in item["internal_authors"]] == ["Ada Example"], item["internal_authors"]
+    assert [source["source"] for source in item["sources"]] == ["crossref", "orcid"], item["sources"]
+    assert list(item["field_provenance"]) == ["title", "year", "venue"], item["field_provenance"]
+    item_id = item["id"]
+assert isinstance(item_id, int) and page["next_after"] is None, page
+print(item_id)
 PY
 }
 
@@ -1438,16 +1454,21 @@ start_forward() {  # start_forward <resource>: kubectl port-forward on 127.0.0.1
 }
 stop_forward() { stop_process "$FORWARD_PID"; FORWARD_PID=""; }
 
-read_back() {  # read_back <phase>: the publication and /readyz through a new port forward
-  local pub_id
+# read_back <phase> <PubDex version>: the publication and /readyz through a
+# new port forward, from the read API of the PubDex release whose chart is
+# deployed (publications_path, DB/lib/compose_acceptance.sh).
+read_back() {
+  local pub_id path
+  [ -n "${2:-}" ] || fail "read_back needs the PubDex version of the chart deployed ($1)"
+  path="$(publications_path "$2")"
   start_forward "service/$RELEASE-api"
   [ "$(http /readyz "$WORK/readyz.json")" = 200 ] || fail "GET /readyz did not answer 200 ($1)"
-  [ "$(http /v0/publications "$WORK/publications.json")" = 200 ] || fail "GET /v0/publications did not answer 200 ($1)"
-  pub_id="$(publication_check "$WORK/publications.json" 2>&1)" || fail "the demonstration's publication ($1): $pub_id"
+  [ "$(http "$path" "$WORK/publications.json")" = 200 ] || fail "GET $path did not answer 200 ($1)"
+  pub_id="$(publication_check "$WORK/publications.json" "$path" 2>&1)" || fail "the demonstration's publication ($1): $pub_id"
   stop_forward
   if [ -z "$PUB_ID" ]; then PUB_ID="$pub_id"; fi
-  [ "$pub_id" = "$PUB_ID" ] || fail "the publication's pub_id is $pub_id, it was $PUB_ID ($1)"
-  ok "GET /v0/publications through 127.0.0.1:$PORT serves $DEMO_DOI field by field (pub_id $pub_id); /readyz 200"
+  [ "$pub_id" = "$PUB_ID" ] || fail "the publication's id is $pub_id, it was $PUB_ID ($1)"
+  ok "GET $path of PubDex $2 through 127.0.0.1:$PORT serves $DEMO_DOI field by field (id $pub_id); /readyz 200"
 }
 
 pods_of() {  # pods_of <component>: "<uid> <image> <image id> <ready>" for each pod not being deleted
@@ -1653,7 +1674,7 @@ step 7 "Checking revision 1: the published images, the record of schema changes,
 check_revision "revision 1" "$BASE_APP_REF" "$BASE_PG_REF" 1 INFO
 record_is eval_sql "$PRECEDING_RECORD" "revision 1"
 ok "the database records the schema changes of PubDex $PRECEDING: $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -)"
-read_back "revision 1"
+read_back "revision 1" "$PRECEDING"
 helm_ get notes "$RELEASE" --namespace "$NAMESPACE" > "$WORK/notes.log" 2>&1 || { cat "$WORK/notes.log" >&2; fail "helm get notes failed"; }
 forward_line="kubectl --namespace $NAMESPACE port-forward service/$RELEASE-api 8000:8000"
 grep -Fqx "  $forward_line" "$WORK/notes.log" \
@@ -1679,7 +1700,7 @@ check_revision "revision 2" "$APP_TAG" "$PG_TAG" 2 DEBUG
   != "$checksum_before" ] || fail "the read service's checksum/config did not change with the setting"
 ok "the changed setting changed the read service's checksum/config"
 check_database "revision 2"
-read_back "revision 2"
+read_back "revision 2" "$CHECKOUT_VERSION"
 dry_run "$WORK/eval-pods-2.yaml"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
@@ -1695,7 +1716,7 @@ check_database "rollback"
 rollback_schema_job "rollback"
 record_kept eval_sql "rollback"
 ok "the schema and its record stay as the upgrade left them"
-read_back "rollback"
+read_back "rollback" "$PRECEDING"
 ok "PubDex $PRECEDING's images serve the demonstration's publication on this checkout's schema"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^3[[:space:]].*deployed.*Rollback to 1' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 3 is not the rollback to 1"; }
@@ -1727,7 +1748,7 @@ schema_job "$RELEASE-schema-upgrade-4" "revision 4" "$NOTHING"
 record_kept eval_sql "revision 4"
 check_revision "revision 4" "$APP_TAG" "$PG_TAG" 1 INFO
 check_database "revision 4"
-read_back "revision 4"
+read_back "revision 4" "$CHECKOUT_VERSION"
 ok "the record is unchanged; steps 10 to 13 run this checkout's chart and the images under test"
 
 # --- 10. password change -----------------------------------------------------------------------
@@ -1749,7 +1770,7 @@ rm -f -- "$WORK/role-passwords"
 grep -q 'each authenticated a new connection' "$WORK/role-passwords.log" || { cat "$WORK/role-passwords.log" >&2; fail "020_role_passwords.sh did not confirm the new passwords"; }
 ok "020_role_passwords.sh --stdin set the three passwords; each authenticated a new connection"
 restart_api 1 "$APP_TAG"
-read_back "password change"
+read_back "password change" "$CHECKOUT_VERSION"
 logins_changed "$NAMESPACE" "$RELEASE-postgresql-0" "$WORK/eval-rotated/secrets" "$WORK/eval/secrets" postgres app_readonly app_writer
 ok "the password change took $((SECONDS - started))s"
 
@@ -1933,7 +1954,7 @@ schema_job "$RELEASE-schema-upgrade-1" "fresh install" "$APPLIED"
 record_is eval_sql "$CHECKOUT_RECORD" "fresh install"
 ok "PostgreSQL initialised the baseline on its new volume; the database records this checkout's schema changes, $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -), applied by $(applied)"
 check_revision "fresh install" "$APP_TAG" "$PG_TAG" 1 INFO
-read_back "fresh install"
+read_back "fresh install" "$CHECKOUT_VERSION"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
 helm_run uninstall "$RELEASE" --wait --timeout "${WAIT_SECONDS}s"
@@ -2272,7 +2293,7 @@ check_revision "external revision 1" "$BASE_APP_REF" "" 1 INFO
 record_is server_sql "$PRECEDING_RECORD" "external revision 1"
 ok "the database records the schema changes of PubDex $PRECEDING: $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -)"
 external_demonstration "$BASE_APP_REF"
-read_back "external revision 1"
+read_back "external revision 1" "$PRECEDING"
 tls="$(server_sql "SELECT count(*) || ' ' || bool_and(s.ssl) || ' ' || min(s.version) FROM pg_stat_ssl s
   JOIN pg_stat_activity a USING (pid) WHERE a.usename = 'app_readonly'")" || fail "cannot ask the server for its sessions"
 read -r tls_sessions tls_all tls_version <<<"$tls"
@@ -2301,7 +2322,7 @@ check_revision "external revision 2" "$APP_TAG" "" 2 DEBUG
 [ "$(schema_ids)" = "$ids_before" ] || fail "the schema's objects have new ids: the setup initialised the database again"
 ok "the schema's objects keep their ids ($ids_before): no second initialisation"
 no_admin_credential_in_use
-read_back "external revision 2"
+read_back "external revision 2" "$CHECKOUT_VERSION"
 dry_run "$WORK/external-pods-2.yaml"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
@@ -2334,7 +2355,7 @@ ok "the API server's watch, replayed from before the upgrade, shows $(tr '\n' ' 
 record_kept server_sql "the password change"
 ok "the schema upgrade found nothing outstanding: the record of schema changes is unchanged"
 restart_api 2 "$APP_TAG"
-read_back "external password change"
+read_back "external password change" "$CHECKOUT_VERSION"
 logins_changed "$SERVER_NAMESPACE" "$SERVER_POD" "$WORK/external-rotated/secrets" "$WORK/external/secrets" app_readonly app_writer
 [ "$(schema_ids)" = "$ids_before" ] || fail "the schema's objects have new ids after the password change"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
@@ -2396,7 +2417,7 @@ ok "helm status: revision 4, STATUS: failed; helm history: revision 3 still depl
   || fail "the failed upgrade replaced read service pods: $(pods_of api)"
 [ "$(k get configmap "$RELEASE-config" --output 'jsonpath={.data.PEOPLE_PUBS_API_LOG_LEVEL}')" = DEBUG ] \
   || fail "the failed upgrade changed the ConfigMap's log level"
-read_back "after the failed upgrade"
+read_back "after the failed upgrade" "$CHECKOUT_VERSION"
 ok "the running release is as step 18 left it: the same read service pods, log level DEBUG, ready, the same publication"
 started=$SECONDS
 mark_hook_kinds
@@ -2425,7 +2446,7 @@ k delete job,configmap,serviceaccount -l "app.kubernetes.io/instance=$RELEASE,ap
 wait_until 120 no_setup_pod || fail "the failed setup's pod is still there: $(setup_pods)"
 ok "the routine upgrade left the failed setup's Job; kubectl delete job,configmap,serviceaccount -l ... removed it and its pod"
 no_admin_credential_in_use
-read_back "routine upgrade"
+read_back "routine upgrade" "$CHECKOUT_VERSION"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
@@ -2454,7 +2475,7 @@ check_revision "external rollback" "$BASE_APP_REF" "" 1 INFO
 record_kept server_sql "the external rollback"
 ok "the schema keeps its ids and its record: PubDex $PRECEDING's image serves on this checkout's schema"
 no_admin_credential_in_use
-read_back "external rollback"
+read_back "external rollback" "$PRECEDING"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^6[[:space:]].*deployed.*Rollback to 1' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 6 is not the rollback to 1"; }
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
@@ -2537,7 +2558,7 @@ RECORD_A="$RECORD"
 ok "the database records A's schema changes, $(cut -d' ' -f2 <<<"$RECORD" | paste -sd' ' -), applied by $(applied)"
 external_demonstration "$A_APP"
 stamped "$A_TRANSFORM" "test release A"
-read_back "test release A"
+read_back "test release A" "$A_VERSION"
 ok "test release A serves the demonstration's publication; every row carries its transform version people_pubs/$A_TRANSFORM"
 
 # --- 23. a routine upgrade to B1, which cannot complete --------------------------------------------
@@ -2606,7 +2627,8 @@ ok "kubectl get pods: B1's pod $B1_POD runs and is not ready; its events: $(sort
 sed 's/^/        /' "$WORK/pods.txt"
 start_forward "pod/$B1_POD"
 [ "$(http /readyz "$WORK/readyz-b1.json")" = 503 ] || fail "B1's pod: GET /readyz did not answer 503"
-[ "$(http /v0/publications "$WORK/publications-b1.json")" = 503 ] || fail "B1's pod: GET /v0/publications did not answer 503"
+b1_path="$(publications_path "$B1_VERSION")"
+[ "$(http "$b1_path" "$WORK/publications-b1.json")" = 503 ] || fail "B1's pod: GET $b1_path did not answer 503"
 stop_forward
 message="$("$PY" -I - "$WORK/readyz-b1.json" "$WORK/publications-b1.json" "$B1_CHANGE" <<'PY'
 import json, sys
@@ -2620,7 +2642,7 @@ assert publications == {"error": {"code": "schema_upgrade_required", "message": 
 print(message)
 PY
 )" || fail "B1's pod does not answer with the schema upgrade it needs: $message"
-ok "B1's pod: GET /readyz and GET /v0/publications answer 503 schema_upgrade_required: $message"
+ok "B1's pod: GET /readyz and GET $b1_path answer 503 schema_upgrade_required: $message"
 k logs "$B1_POD" > "$WORK/b1-pod.log" 2>&1 || { cat "$WORK/b1-pod.log" >&2; fail "kubectl logs $B1_POD failed"; }
 grep -F "schema_upgrade_required: $message" "$WORK/b1-pod.log" > "$WORK/b1-refusal.log" \
   || { tail -n 20 "$WORK/b1-pod.log" >&2; fail "the log of B1's pod does not name the schema upgrade it needs"; }
@@ -2629,7 +2651,7 @@ a_pod="$(pods_of api | awk -v image="$A_APP" '$2 == image')"
 [ "$(cut -d' ' -f1 <<<"$a_pod")" = "$API_UIDS" ] && [ "$(cut -d' ' -f4 <<<"$a_pod")" = true ] \
   || fail "A's read service pod is not the one before the upgrade, or not ready: $(pods_of api)"
 record_kept server_sql "the routine upgrade to B1"
-read_back "while B1's pod is not ready"
+read_back "while B1's pod is not ready" "$A_VERSION"
 ok "A's pod is the same and ready, and serves the publication; the record of schema changes is unchanged ($((SECONDS - started))s)"
 
 # --- 24. the upgrade to B1 with the schema upgrade ------------------------------------------------
@@ -2662,7 +2684,7 @@ ok "B1's pod $B1_POD of step 23, not replaced, turned ready once the schema upgr
 no_admin_credential_in_use
 run_task fixture
 stamped "$B1_TRANSFORM" "test release B1"
-read_back "test release B1"
+read_back "test release B1" "$B1_VERSION"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^3[[:space:]].*deployed' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 3 is not deployed"; }
 ok "B1's ingestion task ingested the demonstration's payloads again: every row carries people_pubs/$B1_TRANSFORM; helm history: revision 3 deployed ($((SECONDS - started))s)"
@@ -2682,7 +2704,7 @@ ok "the schema and its record stay as B1 left them, $B1_CHANGE included; A's rea
 no_admin_credential_in_use
 run_task fixture
 stamped "$A_TRANSFORM" "the rollback to A"
-read_back "rollback to A"
+read_back "rollback to A" "$A_VERSION"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^4[[:space:]].*deployed.*Rollback to 1' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 4 is not the rollback to 1"; }
 admin_secret_absent "after the rollback to A"
@@ -2941,7 +2963,7 @@ for ref in "$BASE_APP_REF" "$BASE_PG_REF"; do
     || fail "the image the kubelet pulled for $ref does not carry the digest ${ref##*@}: $(cat "$WORK/node-image.txt")"
 done
 ok "the kubelet pulled both published images by digest, anonymously, with pull policy IfNotPresent; the node's images carry the digests"
-read_back "floor revision 1"
+read_back "floor revision 1" "$PRECEDING"
 dry_run "$WORK/floor/eval-pods-1.yaml"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
@@ -2960,7 +2982,7 @@ ok "the database records this checkout's schema changes, $(cut -d' ' -f2 <<<"$RE
 check_revision "floor revision 2" "$APP_TAG" "$PG_TAG" 2 DEBUG
 ok "the kubelet started the images kind loaded, with pull policy Never"
 check_database "floor revision 2"
-read_back "floor revision 2"
+read_back "floor revision 2" "$CHECKOUT_VERSION"
 dry_run "$WORK/floor/eval-pods-2.yaml"
 helm_run test "$RELEASE" --timeout "${WAIT_SECONDS}s"
 ok "helm test passed"
@@ -2977,7 +2999,7 @@ check_database "floor rollback"
 rollback_schema_job "floor rollback"
 record_kept eval_sql "floor rollback"
 ok "the schema and its record stay as the upgrade left them"
-read_back "floor rollback"
+read_back "floor rollback" "$PRECEDING"
 helm_ history "$RELEASE" --namespace "$NAMESPACE" > "$WORK/history.log" 2>&1 || fail "helm history failed"
 grep -Eq '^3[[:space:]].*deployed.*Rollback to 1' "$WORK/history.log" || { cat "$WORK/history.log" >&2; fail "revision 3 is not the rollback to 1"; }
 ok "helm history: revision 3 deployed, rollback to 1"

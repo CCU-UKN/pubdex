@@ -68,9 +68,9 @@
 # time, so every build takes Debian 13's newest security updates of them;
 # the build log and the image's package database record which ones.
 
-ARG PYTHON_BASE=python:3.11.18-slim-trixie@sha256:82209229d3fda30d71e603ec95bb4bea0476635ba6df3df2e32284e036654f51
-ARG DEBIAN_BASE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
-ARG POSTGRES_ENTRYPOINT_IMAGE=postgres:16.16-trixie@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8
+ARG PYTHON_BASE=python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+ARG DEBIAN_BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG POSTGRES_ENTRYPOINT_IMAGE=postgres:16.16-trixie@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
 ARG PG_MAJOR=16
 ARG PG_VERSION=16.16
 ARG PG_SHA256=9d5cd8633043b75740d5d59749c6b7365e6aeb53c47098b1a5e80bb18f87881a
@@ -259,5 +259,5 @@ LABEL org.opencontainers.image.title="PubDex PostgreSQL" \
       org.opencontainers.image.created="${PEOPLE_PUBS_CREATED}" \
       org.opencontainers.image.source="${PEOPLE_PUBS_SOURCE}" \
       org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim" \
-      org.opencontainers.image.base.digest="sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4" \
+      org.opencontainers.image.base.digest="sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0" \
       pubdex.postgresql-version="${PG_VERSION}"

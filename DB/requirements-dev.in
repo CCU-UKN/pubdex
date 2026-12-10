@@ -1,7 +1,10 @@
 # DB-local development and test dependencies: the runtime set at the versions
 # requirements.txt locks, plus the test tools. PyYAML reads the manifests the
-# Helm chart renders, in the chart checks (run_chart_checks.sh).
+# Helm chart renders, in the chart checks (run_chart_checks.sh). jsonschema
+# checks the read API's OpenAPI document and validates the service's responses
+# against its schemas (tests/test_api_openapi.py); the image never carries it.
 -c requirements.txt
 -r requirements.in
+jsonschema==4.26.0
 pytest==9.0.3
 pyyaml==6.0.3

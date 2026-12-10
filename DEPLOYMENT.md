@@ -51,7 +51,7 @@ Try it with the synthetic demonstration, on a stack you remove afterwards:
 
 ```bash
 docker compose run --rm demo
-curl -s 'http://127.0.0.1:8000/v0/publications?limit=5'
+curl -s 'http://127.0.0.1:8000/v1/publications?limit=5'
 ```
 
 Stop and remove:
@@ -271,23 +271,32 @@ names: `docker compose -p <name>` on every command, or
 
 ## The read service
 
-At `http://127.0.0.1:8000` by default, it serves three endpoints and no
-more: `GET /livez` (the process runs), `GET /readyz` (a database connection
-within 5 seconds and the snapshot readable, else 503 with the reason) and
-`GET /v0/publications` (a page of the canonical list, with the CSV export's
-columns). It is preliminary, the foundation of the versioned read API of task
-3a and not that API: everything under `/v0/` may change.
-[`DB/README.md`](DB/README.md), section 11, documents the parameters, format,
-errors and settings. It runs as `app_readonly`, in read-only sessions, with
-no TLS and no authentication, so the stack publishes it on 127.0.0.1 only,
+At `http://127.0.0.1:8000` by default, it serves version 1 of the read API
+under `/v1/` — the canonical publications, the internal people with their
+names and ORCID iDs, the source coverage and the API's OpenAPI document —
+and `GET /livez` (the process runs) and `GET /readyz` (a database
+connection within 5 seconds and the serving snapshots readable, else 503
+with the reason). [`API.md`](API.md) documents the API for its clients;
+[`DB/README.md`](DB/README.md), section 11, the service's settings.
+
+**What it exposes.** The read service has no authentication: whoever can
+reach it can read every publication it serves and the names and ORCID iDs
+of the people your roster marks internal. It runs as `app_readonly`, in
+read-only sessions, with no TLS, so the stack publishes it on 127.0.0.1 only,
 which keeps other hosts out on a supported Engine ([What you
 need](#what-you-need)) and does not replace a firewall: to serve other
 machines, put a reverse proxy with TLS in front of it, or use
 `PEOPLE_PUBS_HTTP_ADDRESS` only on a network you trust.
 
-It reads the serving snapshot `biblio.publications_canon_web`, which changes
-only when refreshed: the attribution command refreshes it after a rule
-change; after an ingestion, refresh it — from cron for a regular refresh
+**After an upgrade from 0.3.0 or earlier.** Those PubDex releases serve
+`/v0/publications` and nothing under `/v1/`. A reverse proxy that forwards
+only `/v0/` to the read service has to forward `/v1/` instead, and the
+clients move to `/v1/`: [`CHANGELOG.md`](CHANGELOG.md), PubDex 0.4.0,
+*Upgrade and rollback*, says what changes for them.
+
+It reads the serving snapshots, which change only when refreshed, all
+together: the attribution command refreshes them after a rule change; after
+an ingestion, refresh them — from cron for a regular refresh
 ([`DB/README.md`](DB/README.md), section 9) — with
 
 ```bash
@@ -401,7 +410,7 @@ request.
 [`QUICKSTART.md`](QUICKSTART.md) inside the stack, as `app_writer`: the
 bundled roster, the bundled ORCID and Crossref payloads — no provider
 request — and the fictional institute they name as an attribution rule,
-which refreshes the snapshot; `GET /v0/publications` then serves the DOI
+which refreshes the snapshots; `GET /v1/publications` then serves the DOI
 `10.5555/pubdex-fixture-001`. It writes synthetic records: run it only on a
 stack you remove afterwards with `docker compose down --volumes`.
 
@@ -501,7 +510,7 @@ runs.
 | Service | Health check | Healthy means |
 |---|---|---|
 | `postgres` | `pg_isready` on TCP, and a query of the roles | the server accepts connections, and both application roles have their passwords |
-| `api` | `python -m people_pubs.api.probe` (`/readyz`), every 30 seconds | `/readyz` answers 200 within the probe's 4 seconds: a database connection in time, a schema the application supports and the snapshot readable |
+| `api` | `python -m people_pubs.api.probe` (`/readyz`), every 30 seconds | `/readyz` answers 200 within the probe's 4 seconds: a database connection in time, a schema the application supports and the serving snapshots readable |
 
 The read service starts once PostgreSQL is healthy and the schema upgrade
 has succeeded, and the database check includes the role passwords, so a
@@ -512,7 +521,7 @@ unresponsive process. While PostgreSQL is down, `/readyz` answers 503
 `database_unavailable` within 5 seconds and `/livez` 200; the read service
 recovers by itself once PostgreSQL is back. On a schema it does not support,
 which only a read service started without the schema upgrade meets,
-`/readyz` and `/v0/publications` answer 503 with the reason
+`/readyz` and every `/v1/` route that reads the database answer 503 with the reason
 `schema_upgrade_required` or `schema_not_supported` and a message that names
 the schema upgrade ([`VERSIONING.md`](VERSIONING.md), *Schema changes and
 the schema upgrade*).
@@ -1083,10 +1092,10 @@ which may add options of the run's own; the last column names them.
 
 | Block | Ran by | Differences and limits |
 |---|---|---|
-| `pg_dump -U postgres -Fc people_db` | stage 11, steps 1 and 6 | before the upgrade from test release A (step 1), with the verification query run first and its counts kept; step 6 ran the dump before the upgrades from the published preceding release, 0.2.0, and from the floor, 0.1.0, without that query |
-| `pubdex:<version>@sha256` | stage 11, steps 1, 3 and 6 | `.env` was written whole, naming the project, both images by local tag for test releases and by digest for 0.2.0 and 0.1.0, and a port of the run's own; `up` also got `--wait-timeout`. To test release B1, with a backward-compatible schema change (step 1), to B2, with one that is not (step 3), and from 0.2.0 and from 0.1.0 to A (step 6): each schema upgrade applied exactly the new schema changes and recorded them, and the read service served the publication |
+| `pg_dump -U postgres -Fc people_db` | stage 11, steps 1 and 6 | before the upgrade from test release A (step 1), with the verification query run first and its counts kept; step 6 ran the dump before the upgrades from the published preceding release, 0.3.0, and from the floor, 0.1.0, both by digest, without that query |
+| `pubdex:<version>@sha256` | stage 11, steps 1, 3 and 6 | `.env` was written whole, naming the project, both images by local tag for test releases and by digest for 0.3.0 and 0.1.0, and a port of the run's own; `up` also got `--wait-timeout`. To test release B1, with a backward-compatible schema change (step 1), to B2, with one that is not (step 3), and from 0.3.0 and from 0.1.0 to A (step 6): each schema upgrade applied exactly the new schema changes and recorded them, and the read service served the publication |
 | `docker compose logs schema-upgrade` | stage 11, steps 1 to 6 | with `--no-color`, after every start; `ps --all` ran after the refusal of step 4 only, with `--format` |
-| `pubdex:<previous version>@sha256` | stage 11, steps 2 and 6 | from B1 back to A (step 2), after which A's ingestion wrote on B1's schema with A's transform version, and from A back to 0.2.0 and to 0.1.0 (step 6), whose read services served on A's schema; `.env` and `--wait-timeout` as above |
+| `pubdex:<previous version>@sha256` | stage 11, steps 2 and 6 | from B1 back to A (step 2), after which A's ingestion wrote on B1's schema with A's transform version, and from A back to 0.3.0 and to 0.1.0 (step 6), whose read services served on A's schema. Ingestion after an image rollback ran only for test release A, on B1's schema (step 2): step 6 ran no ingestion of the published releases after their rollback. `.env` and `--wait-timeout` as above |
 | `docker compose down --volumes` | stage 11, steps 4 and 5 | A's files and images were already in place from the image rollback that A refused in step 4, so `down --volumes` ran after them, with A's `compose.yaml`; `--wait-timeout` as above. The verification query counted what it counted before the backup |
 
 ## Checking a deployment
@@ -1180,10 +1189,25 @@ depending on one host.
 - **`set_passwords.sh`: `a new api container reads another password`** — give
   the script your `.env`'s `PEOPLE_PUBS_SECRETS_DIR` or your `-p`, `-f`,
   `--env-file` options. Nothing was changed.
-- **`/readyz` 503 `read_surface_unavailable`** — the snapshot is missing,
-  unreadable for `app_readonly` or unpopulated; a database restored from
-  elsewhere may lack the runtime patch ([`DB/README.md`](DB/README.md),
-  section 3.2).
+- **`/readyz` 503 `read_surface_unavailable`** — a serving snapshot is missing,
+  unreadable for `app_readonly` or unpopulated (next entry); a database
+  restored from elsewhere may lack the runtime patch
+  ([`DB/README.md`](DB/README.md), section 3.2).
+- **`CONCURRENTLY cannot be used when the materialized view is not
+  populated`**, from every refresh, while `/readyz` and the routes that read
+  the snapshot answer 503 `read_surface_unavailable` — a serving snapshot is
+  unpopulated, after a `REFRESH … WITH NO DATA` or a restore that stopped
+  before its data. The serving snapshots refresh together, in one
+  transaction, so `publications_canon_web` stops refreshing too. List the
+  unpopulated ones with `docker compose exec -T postgres psql -U postgres -d
+  people_db -XAtc "SELECT matviewname FROM pg_matviews WHERE schemaname =
+  'biblio' AND NOT ispopulated"`, then refresh each without `CONCURRENTLY`,
+  in the order `publication_dedup_map_web`,
+  `publications_canon_web`, `api_v1_publications`,
+  `api_v1_publication_people`, `api_v1_people`, `api_v1_coverage`, with `docker
+  compose exec -T postgres psql -U postgres -d people_db -X -v
+  ON_ERROR_STOP=1 -c 'REFRESH MATERIALIZED VIEW biblio.<name>'`. The next
+  refresh then succeeds. The suite does not run these commands.
 - **`service "schema-upgrade" didn't complete successfully: exit 1`** — the
   schema upgrade refused the database or a schema change failed; nothing
   that uses the database was started, and `docker compose logs

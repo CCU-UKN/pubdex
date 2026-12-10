@@ -9,6 +9,164 @@ repository, and prototype functionality included here is not claimed as funded
 work; the entries below describe the funded results built on top of it.
 Background: [Origins and funding](README.md).
 
+## PubDex 0.4.0 — unpublished
+
+### Schema changes
+
+- `0007`, backward compatible: adds `biblio.publications.field_provenance`,
+  which records for the title, the year and the venue of a publication the
+  source family that wrote the value, together with that value:
+  `{"title": {"source": "crossref", "value": "…"}, "year": …, "venue": …}`.
+  A field's source holds only while the recorded value equals the field's
+  current value, so a value written without recording its source, by an
+  earlier PubDex release after an image rollback or by hand, leaves that
+  field's source unknown, never wrong. The column starts empty: records gain
+  entries at their next ingestion (*Ingestion changes*).
+- `0008`, backward compatible: adds the serving snapshots of version 1 of the
+  read API, four materialized views in `biblio`: `api_v1_publications`, each
+  canonical publication with its internal authors, its source families with
+  the time and transform version of each source's payload, and the source of
+  its title, year and venue while `field_provenance` records it for the value
+  served; `api_v1_publication_people`, its internal authors by person;
+  `api_v1_people`, the people the roster marks internal, with their ORCID
+  iDs; and `api_v1_coverage`, source coverage with the metrics of
+  `python -m people_pubs.sync.source_coverage_report --summary`. A
+  publication's internal authors are the people linked to its authorships,
+  or to those of its duplicates, flagged internal and internal in the roster.
+  The schema change creates the four with their data, from the serving
+  snapshots as last refreshed, and with statistics. It replaces
+  `biblio.refresh_serving_snapshots()`, keeping its signature, owner,
+  `SECURITY DEFINER`, `search_path` and grants: it refreshes the four after
+  `publication_dedup_map_web` and `publications_canon_web`, all six in one
+  transaction under the refresh lock. `DB/refresh_publications_canon_web.sql`
+  calls the function.
+
+### Ingestion changes
+
+The transform version is 1.15.0 (PubDex 0.3.0: 1.14.0). A re-ingestion
+writes rows stamped `people_pubs/1.15.0` and records, with every title,
+year or venue it writes, the source family that supplied the value: the
+Crossref, DataCite, Semantic Scholar, DBLP and OpenAlex searches, the import
+of ORCID works, the manual DOI import, the Crossref, DataCite, Semantic
+Scholar, DBLP and OpenAlex backfills, both duplicate merges and the repair
+of title-matched backfills. Only a value the source supplied is recorded:
+
+- a field the source leaves empty keeps its stored value and its entry, and
+  so does a value a backfill passes back where its source has none;
+- the import of ORCID works records `crossref` for each field Crossref
+  supplied and `orcid` for a title or a year from ORCID; the manual DOI
+  import records `crossref` or `manual` per field in the same way;
+- the OpenAlex search and backfill record `openalex` for the fields they
+  write, those no more trusted source holds;
+- a duplicate merge keeps the kept record's entries, and a year or a venue
+  it takes from the dropped record takes that record's entry where it holds;
+- the repair of a title-matched backfill records `orcid` or `openalex`, the
+  provider of the title it restores.
+
+A write of the value a field already holds records the source of that
+write. Every other column is written as with 1.14.0.
+
+**Existing records** gain field provenance at their next ingestion: the
+scheduled jobs record it for each record they rewrite, within their
+staleness windows. Until then a field's source is unknown. These commands
+rewrite the three fields sooner, each where its source states them:
+
+- `python -m people_pubs.sync.crossref_backfill --force`, for rows with a
+  DOI; the DataCite, Semantic Scholar and DBLP backfills with `--force`;
+  and `python -m people_pubs.sync.backfill_all --force`, which runs the
+  Crossref, DataCite and Semantic Scholar backfills (the last needs its API
+  key, or `--skip-semantic`). Each processes at most `--max` rows per run
+  (default 200). In queue mode a row tried within the attempt cooldown
+  waits unless `--attempt-cooldown-days 0` is given; the DBLP backfill has
+  no cooldown. `--only-pub-id` names the rows instead.
+- `python -m people_pubs.sync.orcid_works` without `--refreshed-before` or
+  `--max-age-days` re-imports the ORCID works of every person with an ORCID
+  iD, from `--since` on (default 2019-01-01); `--only-person-id` one
+  person's.
+
+The OpenAlex backfill is not one of them: it writes only fields no more
+trusted source holds.
+
+### Upgrade and rollback
+
+An upgrade to 0.4.0 is supported from 0.3.0, the preceding PubDex release,
+and from 0.1.0, the floor, with the steps of an upgrade to 0.3.0: the schema
+upgrade, `python -m people_pubs.schema upgrade`, runs before the read
+service and ingestion start. It applies schema changes `0007` and `0008`,
+and from 0.1.0 also `0001` to `0006`. All are backward compatible, so the
+way back is an image rollback.
+
+**What the upgrade changes.** Schema change `0007` adds the field-provenance
+column, empty; no stored value changes. Records gain entries as ingestion
+rewrites them (*Ingestion changes*). Schema change `0008` creates the read
+API's serving snapshots with their data and statistics, so they can be
+served as soon as the upgrade ends; nothing has to be refreshed first. Until
+ingestion records them, every field's source in them is unknown. Every
+refresh after the upgrade refreshes all six serving snapshots in one
+transaction: `DB/refresh_publications_canon_web.sh` and its schedule,
+`python -m people_pubs.sync.attribution_rules recompute --refresh-only`, and
+`python -m people_pubs.sync.repair_internal_flags --apply`. The freshness
+check, `DB/check_canon_web_freshness.sh`, reads `publications_canon_web` as
+before; the six share its refresh time.
+
+**The read API.** The read service serves version 1 of the read API under
+`/v1/`, from the four new serving snapshots, and nothing under `/v0/`: `GET
+/v0/publications` is removed without an alias and answers 404 `not_found`,
+like every other path the service does not serve. A client of
+`/v0/publications` moves to `GET /v1/publications`, which pages the same
+canonical list in the same way (`limit` from 1 to 100, default 25; `after`;
+`next_after`). Its items carry `id` (the canonical `pub_id`), `doi`,
+`title`, `year`, `venue`; `internal_authors`, a list of `person_id` and
+`display_name` in place of the comma-joined names; `sources`, each source
+family with the time and transform version of its payload, in place of
+`source_of_truth`; and `field_provenance`, the source of the title, the year
+and the venue, `null` where it is unknown. The list takes the filters
+`year_from`, `year_to`, `doi`, `person` and `source`, combined with AND.
+`GET /v1/publications/{id}` serves one publication; the id of a duplicate
+merged into another publication is not found. `GET /v1/people` and `GET
+/v1/people/{id}` serve the people the roster marks internal: their id, name
+and ORCID iD, with the filter `orcid`. `GET /v1/coverage` serves the source
+coverage of the canonical publications. Every route answers HEAD as well.
+`GET /v1/openapi.json` serves the API's description: an OpenAPI 3.1 document
+of every route, parameter, response and error code, the one the image ships,
+whose `info.version` (`1.0.0`) is the version of the description, not of the
+release. Errors keep their object, `{"error": {"code", "message",
+"parameter"}}`, and their codes; each parameter that is refused has a fixed
+message. [`API.md`](API.md) documents version 1 for its clients. The
+response schemas of `/v1/` are stable: a later release may add fields, but
+neither removes nor renames one. The read service has no authentication, so
+anyone who can reach it can read the names and ORCID iDs of the internal
+people as well as the publications. A proxy or ingress rule that forwards
+only `/v0/` to the read service has to forward `/v1/` instead. The chart's
+`helm test` asks for the first page of `/v1/publications`. Two example
+clients in `examples/` show the API in use: `curl.sh`, for a POSIX shell and
+curl, pages once through the publications and fetches a person and the
+coverage; `person_publications.py`, for Python and its standard library
+alone, writes one internal person's publications as CSV with the source of
+each field. `/livez` and `/readyz` keep their paths and answers; `/readyz`
+checks the four snapshots `/v1/` reads, so it answers 200 as soon as the
+schema upgrade has created them. The service's sessions also set
+`plan_cache_mode=force_custom_plan`, after any options its connection string
+sets.
+
+**Rollback.** After an image rollback to 0.3.0, the column stays, and 0.3.0
+neither reads nor writes it. A title, year or venue that 0.3.0 changes no
+longer equals its recorded value, so its source becomes unknown; the fields
+it leaves alone keep theirs. After a return to 0.4.0, the next ingestion of
+a record records its sources again. 0.3.0's read service serves
+`/v0/publications` again and nothing under `/v1/`. The read API's snapshots
+stay as well, unused by 0.3.0: its `DB/refresh_publications_canon_web.sql`
+refreshes only `publication_dedup_map_web` and `publications_canon_web`,
+while its `attribution_rules` and `repair_internal_flags` refresh all six
+through the function. After a return to 0.4.0, the next refresh brings them
+up to date; run `python -m people_pubs.sync.attribution_rules recompute
+--refresh-only` at once if the read API should not wait for the schedule.
+
+### Images
+
+Both images are built on newer builds of their base images, which carry
+Debian 13's updates; Python stays 3.11.18 and PostgreSQL 16.16.
+
 ## PubDex 0.3.0 — published 2026-12-03
 
 ### Schema changes

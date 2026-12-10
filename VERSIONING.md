@@ -131,7 +131,7 @@ schema. That decides how an upgrade across it is rolled back
 
 From 0.2.0 on, the application checks the schema before it uses the
 database. Against a database that lacks schema changes of its images, the
-read service is not ready, and `/readyz` and `/v0/publications` answer 503
+read service is not ready, and `/readyz` and every `/v1/` route that reads the database answer 503
 with the reason `schema_upgrade_required`; against a database with a schema
 change of a later PubDex release that is not backward compatible, or a
 record it cannot accept, with `schema_not_supported`. The message names the
@@ -153,8 +153,9 @@ transform version that wrote them until ingestion writes them again.
   between. [`releases/FLOOR`](releases/FLOOR) names the floor for upgrading
   to the version of the checkout, and each PubDex release's entry in the
   release record the floor that was in force for it. A PubDex release may
-  raise the floor; its notes then say so. For PubDex 0.3.0 the floor is
-  0.1.0 and the preceding release 0.2.0; for 0.2.0 both were 0.1.0.
+  raise the floor; its notes then say so. For PubDex 0.4.0 the floor is
+  0.1.0 and the preceding release 0.3.0; for 0.3.0 the floor was 0.1.0
+  and the preceding release 0.2.0; for 0.2.0 both were 0.1.0.
 - **What is tested.** The suite runs the upgrade from the floor and from
   the preceding PubDex release, the newest one the release record holds
   below `VERSION`. An upgrade from a release between those two rests on the
@@ -209,10 +210,12 @@ run; in external mode, with the server's own means. The new PubDex
 release's notes say when an upgrade needs this.
 
 A rollback never removes a schema change. The schema changes of PubDex
-0.2.0 and 0.3.0 are all backward compatible, so a rollback from 0.3.0 to
-0.2.0 or 0.1.0, and from 0.2.0 to 0.1.0, is an image rollback: in stage
-11, 0.2.0 and 0.1.0, which has no schema check, serve the publication on
-0.3.0's schema, and in stage 9, 0.2.0 does.
+0.2.0, 0.3.0 and 0.4.0 are all backward compatible, so a rollback from
+0.4.0 to 0.3.0, 0.2.0 or 0.1.0, from 0.3.0 to 0.2.0 or 0.1.0, and from
+0.2.0 to 0.1.0, is an image rollback. On 0.4.0's schema the suite runs the
+rollbacks to the preceding release and to the floor: in stage 11, 0.3.0
+and 0.1.0, which has no schema check, serve the publication, and in stage
+9, 0.3.0 does.
 
 ## The release record
 
@@ -353,4 +356,4 @@ longer maintains it.
 
 The dates are those of the Kubernetes project's release information
 (kubernetes.io, *Releases* and *Patch Releases*, and the 1.38 release
-schedule), as read on 2026-12-03.
+schedule), as read on 2026-12-10.

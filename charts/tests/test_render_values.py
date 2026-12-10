@@ -141,7 +141,7 @@ REFUSED = {
     "ingress-without-hosts": (["--set", "ingress.enabled=true"], ["at '/ingress/hosts'", "minItems: got 0, want 1"]),
     "ingress-host-is-a-url": ([*INGRESS[:-1], "ingress.hosts[0].host=https://pubdex.example.org"],
                               ["at '/ingress/hosts/0/host'", "does not match pattern"]),
-    "ingress-path-not-absolute": ([*INGRESS, "--set", "ingress.hosts[0].paths[0].path=v0",
+    "ingress-path-not-absolute": ([*INGRESS, "--set", "ingress.hosts[0].paths[0].path=v1",
                                    "--set", "ingress.hosts[0].paths[0].pathType=Prefix"],
                                   ["at '/ingress/hosts/0/paths/0/path'", "does not match pattern"]),
     "ingress-unknown-path-type": ([*INGRESS, "--set", "ingress.hosts[0].paths[0].path=/",

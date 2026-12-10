@@ -10,8 +10,8 @@ and fails on any difference: a file edited, added or removed.
 
 Each file of DB/schema/ has to follow the rules people_pubs.schema applies
 before it connects -- its name, its opening comment and its declaration,
-statements that run in a transaction -- and every change of 0.2.0 and 0.3.0
-only adds: it declares itself backward compatible and holds none of the
+statements that run in a transaction -- and every change of 0.2.0, 0.3.0 and
+0.4.0 only adds: it declares itself backward compatible and holds none of the
 statements the compatibility heuristic refuses.
 """
 from __future__ import annotations
@@ -44,6 +44,9 @@ CHANGES_OF_0_2_0 = ["0001_schema_change_record"]
 #: 0.2.0, so that a rollback to 0.2.0 stays an image rollback.
 CHANGES_OF_0_3_0 = ["0002_backfill_attempts", "0003_canon_type_policy", "0004_employment_tracking_policy",
                     "0005_publication_dates", "0006_canon_tracking"]
+#: The schema changes PubDex 0.4.0 adds, all of them backward compatible with
+#: 0.3.0, so that a rollback to 0.3.0 stays an image rollback.
+CHANGES_OF_0_4_0 = ["0007_field_provenance", "0008_api_v1_snapshots"]
 
 
 def baseline_differences(directory: Path) -> List[str]:
@@ -111,6 +114,99 @@ def test_the_changes_of_0_3_0_follow_those_of_0_2_0_and_only_add() -> None:
         assert changes[name].backward_compatible, name
         assert schema.compatibility_findings(changes[name].text) == [], name
 
+
+def test_the_changes_of_0_4_0_follow_those_of_0_3_0_and_only_add() -> None:
+    changes = {change.name: change for change in schema.load_changes(SCHEMA)}
+    published = CHANGES_OF_0_2_0 + CHANGES_OF_0_3_0 + CHANGES_OF_0_4_0
+    assert list(changes)[:len(published)] == published
+    for name in CHANGES_OF_0_4_0:
+        assert changes[name].backward_compatible, name
+        assert schema.compatibility_findings(changes[name].text) == [], name
+
+
+def test_field_provenance_only_adds_a_nullable_column_and_its_comment() -> None:
+    change = {change.name: change for change in schema.load_changes(SCHEMA)}["0007_field_provenance"]
+    words = [statement.words for statement in schema.statements(change.text)]
+    # Nullable, without a default: earlier releases insert rows without it,
+    # and NULL means nothing recorded. The table's grants cover the column.
+    assert words[0] == "ALTER TABLE BIBLIO.PUBLICATIONS ADD COLUMN FIELD_PROVENANCE JSONB"
+    assert len(words) == 2
+    assert words[1].startswith("COMMENT ON COLUMN BIBLIO.PUBLICATIONS.FIELD_PROVENANCE IS ")
+    assert not [w for w in words if "REFRESH" in w or w.startswith(("GRANT", "REVOKE", "UPDATE", "INSERT"))]
+
+
+
+#: The serving snapshots of the read API v1, in the order the refresh takes them.
+API_V1_SNAPSHOTS = ("BIBLIO.API_V1_PUBLICATIONS", "BIBLIO.API_V1_PUBLICATION_PEOPLE", "BIBLIO.API_V1_PEOPLE",
+                    "BIBLIO.API_V1_COVERAGE")
+
+
+def test_the_api_v1_snapshots_are_created_with_data_indexed_granted_and_analysed() -> None:
+    change = {change.name: change for change in schema.load_changes(SCHEMA)}["0008_api_v1_snapshots"]
+    words = [statement.words for statement in schema.statements(change.text)]
+    views = [w for w in words if w.startswith("CREATE MATERIALIZED VIEW")]
+    assert [w.split(" AS ", 1)[0] for w in views] == [f"CREATE MATERIALIZED VIEW {name}" for name in API_V1_SNAPSHOTS]
+    # Populated by the schema change, so the read API serves right after it.
+    assert all(w.endswith(" WITH DATA") for w in views)
+    # Each snapshot has the unique index a concurrent refresh needs; both GIN
+    # indexes are without a pending list.
+    unique = [w.split(" ON ", 1)[1].split(" ", 1)[0] for w in words if w.startswith("CREATE UNIQUE INDEX")]
+    assert unique == list(API_V1_SNAPSHOTS)
+    gin = [w for w in words if " USING GIN " in w]
+    assert len(gin) == 2 and all(w.endswith("WITH (FASTUPDATE = OFF)") for w in gin)
+    grants = [w for w in words if w.startswith(("GRANT", "REVOKE", "ALTER DEFAULT PRIVILEGES"))]
+    assert grants == [f"GRANT SELECT ON {', '.join(API_V1_SNAPSHOTS)} TO APP_READONLY, APP_WRITER"]
+    # Statistics before the first request: ANALYZE of the four, after they
+    # and their indexes exist.
+    analyze = [i for i, w in enumerate(words) if w.startswith("ANALYZE")]
+    assert len(analyze) == 1 and words[analyze[0]] == f"ANALYZE {', '.join(API_V1_SNAPSHOTS)}"
+    assert analyze[0] > max(i for i, w in enumerate(words) if w.startswith("CREATE ") and "INDEX" in w)
+    # Nothing refreshed, dropped or written by the change itself.
+    assert not [w for w in words if w.startswith(("REFRESH", "UPDATE", "INSERT", "DELETE"))]
+    # Internal authors: flagged internal at ingest and internal in the roster.
+    assert "AND a.is_internal_at_ingest IS TRUE\n    AND pe.person_kind = 'internal'" in change.text
+
+
+def test_the_api_v1_snapshots_replace_only_the_refresh_function_which_refreshes_all_six() -> None:
+    change = {change.name: change for change in schema.load_changes(SCHEMA)}["0008_api_v1_snapshots"]
+    words = [statement.words for statement in schema.statements(change.text)]
+    replaced = [w.split("(", 1)[0] for w in words if w.startswith("CREATE OR REPLACE")]
+    assert replaced == ["CREATE OR REPLACE FUNCTION BIBLIO.REFRESH_SERVING_SNAPSHOTS"]
+    function = next(w for w in words if w.startswith("CREATE OR REPLACE FUNCTION"))
+    # The baseline's signature and attributes; CREATE OR REPLACE keeps the
+    # owner and the grants, so the change grants nothing on the function.
+    assert function.startswith("CREATE OR REPLACE FUNCTION BIBLIO.REFRESH_SERVING_SNAPSHOTS() RETURNS VOID "
+                               "LANGUAGE PLPGSQL SECURITY DEFINER SET SEARCH_PATH = PG_CATALOG, PG_TEMP AS ")
+    assert not [w for w in words if "ON FUNCTION" in w and w.startswith(("GRANT", "REVOKE"))]
+    body = change.text.split("$func$")[1]
+    lines = [line.strip() for line in body.strip().splitlines()]
+    assert lines == [
+        "BEGIN",
+        "PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('biblio.publications_canon_web.refresh'));",
+        *(f"REFRESH MATERIALIZED VIEW CONCURRENTLY biblio.{name};" for name in (
+            "publication_dedup_map_web", "publications_canon_web", "api_v1_publications",
+            "api_v1_publication_people", "api_v1_people", "api_v1_coverage")),
+        "END;",
+    ]
+    comment = next(w for w in words if w.startswith("COMMENT ON FUNCTION"))
+    assert comment.startswith("COMMENT ON FUNCTION BIBLIO.REFRESH_SERVING_SNAPSHOTS() IS")
+    for name in ("publication_dedup_map_web", "publications_canon_web", "api_v1_publications",
+                 "api_v1_publication_people", "api_v1_people", "api_v1_coverage"):
+        assert f"biblio.{name}" in change.text.split("COMMENT ON FUNCTION", 1)[1], name
+
+
+def test_the_refresh_file_calls_the_refresh_function_in_one_transaction() -> None:
+    text = (ROOT / "DB" / "refresh_publications_canon_web.sql").read_text(encoding="utf-8")
+    statements = [line for line in text.splitlines() if line and not line.startswith(("--", " "))]
+    assert statements == [
+        "\\set ON_ERROR_STOP on",
+        "BEGIN;",
+        "SELECT biblio.refresh_serving_snapshots();",
+        "SELECT",
+        "FROM biblio.publications_canon_web;",
+        "COMMIT;",
+    ]
+    assert "REFRESH" not in "\n".join(line for line in text.splitlines() if not line.startswith("--"))
 
 def test_the_attempts_table_is_granted_like_the_table_it_succeeds_and_keeps_it() -> None:
     change = {change.name: change for change in schema.load_changes(SCHEMA)}["0002_backfill_attempts"]

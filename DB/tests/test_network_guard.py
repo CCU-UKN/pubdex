@@ -59,6 +59,7 @@ def test_every_test_runs_under_the_guard() -> None:
     assert policy is not None
     assert os.environ[network_guard.POLICY_VARIABLE] == policy.to_environment()
     assert os.environ[network_guard.LOG_VARIABLE]
+    assert policy.local_services == set() and network_guard.LOCAL_SERVICES_VARIABLE not in os.environ
     first = os.environ["PYTHONPATH"].split(os.pathsep)[0]
     assert Path(first) == DB_DIR / "tests" / "subprocess_guard", "child processes load the guard first"
     assert psycopg.connect == psycopg.Connection.connect and psycopg.Connection.connect.network_guard
@@ -464,3 +465,122 @@ def test_a_psycopg_the_guard_cannot_wrap_fails_to_import_and_is_recorded(tmp_pat
     assert len(seen) == 1 and "cannot find psycopg.Connection.connect" in seen[0], (
         "a swallowed failure still reaches the enclosing test"
     )
+
+
+# --------------------------------------------------------------------------
+# A test's own services on loopback
+# --------------------------------------------------------------------------
+# Connects to 127.0.0.1 at each port in argv[1:] and prints, per port, the
+# exception's class name or "connected".
+CONNECT_TO_PORTS = '''
+import socket
+import sys
+
+for port in sys.argv[1:]:
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=5).close()
+    except Exception as exc:
+        print(type(exc).__name__)
+    else:
+        print("connected")
+'''
+
+
+def accepted(listener: Listener, count: int) -> bool:
+    """Whether the listener has accepted count connections within a few seconds."""
+    deadline = time.monotonic() + 5
+    while listener.accepted < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return listener.accepted == count
+
+
+def test_a_local_service_is_reachable_only_while_the_test_allows_it(listeners) -> None:
+    allowed, other = listeners(), listeners()
+    with network_guard.expect_refusals() as seen:
+        with pytest.raises(NetworkAccessRefused):
+            socket.create_connection(("127.0.0.1", allowed.port), timeout=5)
+        with network_guard.serving_locally(allowed.port) as policy:
+            assert os.environ[network_guard.LOCAL_SERVICES_VARIABLE] == f"127.0.0.1:{allowed.port}"
+            assert policy.describe().endswith(f"the test's own services on loopback (127.0.0.1:{allowed.port})")
+            socket.create_connection(("127.0.0.1", allowed.port), timeout=5).close()
+            with pytest.raises(NetworkAccessRefused):
+                socket.create_connection(("127.0.0.1", other.port), timeout=5)
+            with pytest.raises(NetworkAccessRefused, match="a database connection"):
+                network_guard.check_database(host="127.0.0.1", port=str(allowed.port))
+        with pytest.raises(NetworkAccessRefused):
+            socket.create_connection(("127.0.0.1", allowed.port), timeout=5)
+    assert network_guard.LOCAL_SERVICES_VARIABLE not in os.environ
+    assert network_guard.policy().local_services == set(), "the installed policy again"
+    assert [entry.split(" (process")[0] for entry in seen] == [
+        f"a connection to 127.0.0.1:{allowed.port}",
+        f"a connection to 127.0.0.1:{other.port}",
+        f"a database connection to 127.0.0.1:{allowed.port}",
+        f"a connection to 127.0.0.1:{allowed.port}",
+    ]
+    assert accepted(allowed, 1) and other.accepted == 0
+
+
+def test_the_processes_a_test_starts_inherit_the_allowance_for_sockets_alone(listeners) -> None:
+    allowed, other = listeners(), listeners()
+    with network_guard.expect_refusals() as seen:
+        with network_guard.serving_locally(allowed.port):
+            sockets = child(CONNECT_TO_PORTS, str(allowed.port), str(other.port))
+            databases = child(CONNECT_THREE_WAYS, str(allowed.port))
+        afterwards = child(CONNECT_TO_PORTS, str(allowed.port))
+    assert sockets.stdout.split() == ["connected", "NetworkAccessRefused"], sockets.stderr
+    assert databases.stdout.split() == ["NetworkAccessRefused"] * 3, "a local service is no database server"
+    assert afterwards.stdout.split() == ["NetworkAccessRefused"], "not inherited once the test withdraws it"
+    assert len(seen) == 5
+    assert accepted(allowed, 1) and other.accepted == 0
+
+
+def test_the_allowance_reads_ipv4_and_ipv6_loopback_entries() -> None:
+    assert network_guard.parse_local_services("") == []
+    assert network_guard.parse_local_services(" 127.0.0.1:8000 ,[::1]:65535,") == [("127.0.0.1", 8000), ("::1", 65535)]
+    with network_guard.using(OFFLINE, [("::1", 8000)]) as policy:
+        assert policy.allows_address("::1", 8000) and policy.allows_address("[::1]", "8000")
+        assert not policy.allows_address("::1", 8001) and not policy.allows_address("127.0.0.1", 8000)
+        assert not policy.allows_database(("::1", "8000"))
+    with network_guard.serving_locally(8000, "::1"), network_guard.serving_locally(8001):
+        assert os.environ[network_guard.LOCAL_SERVICES_VARIABLE] == "[::1]:8000,127.0.0.1:8001"
+        assert network_guard.policy().local_services == {("::1", 8000), ("127.0.0.1", 8001)}
+    assert network_guard.LOCAL_SERVICES_VARIABLE not in os.environ
+
+
+@pytest.mark.parametrize("value", [
+    "localhost:8000", "127.0.0.2:8000", "0.0.0.0:8000", f"{EXTERNAL}:80", "::1:8000", "[::1]", "127.0.0.1",
+    "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:-1", "127.0.0.1:８０００", "127.0.0.1:8000,example.org:80",
+])
+def test_only_a_literal_loopback_address_with_a_port_can_be_allowed(value: str) -> None:
+    with pytest.raises(ValueError, match=network_guard.LOCAL_SERVICES_VARIABLE):
+        network_guard.parse_local_services(value)
+    with network_guard.expect_refusals() as seen:
+        proc = child("print('ran')", env=dict(os.environ, **{network_guard.LOCAL_SERVICES_VARIABLE: value}))
+    assert proc.returncode == network_guard.GUARD_FAILURE_STATUS and proc.stdout == "", "the child is stopped"
+    assert len(seen) == 1 and "could not be installed" in seen[0]
+
+
+@pytest.mark.parametrize("port, address", [(8000, "localhost"), (8000, "127.0.0.2"), (8000, EXTERNAL), (0, "127.0.0.1")])
+def test_a_test_can_allow_nothing_but_a_loopback_port(port: int, address: str) -> None:
+    with pytest.raises(ValueError):
+        network_guard.serving_locally(port, address)
+    assert network_guard.LOCAL_SERVICES_VARIABLE not in os.environ
+
+
+INNER_LOOPBACK_TEST = '''
+import os
+
+from tests import network_guard
+
+
+def test_no_allowance_is_inherited():
+    assert network_guard.LOCAL_SERVICES_VARIABLE not in os.environ
+    assert network_guard.policy().local_services == set()
+'''
+
+
+def test_an_allowance_in_the_callers_environment_is_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(network_guard.LOCAL_SERVICES_VARIABLE, "127.0.0.1:5432")
+    proc = run_inner(tmp_path, {"test_inner.py": INNER_LOOPBACK_TEST})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "1 passed" in proc.stdout

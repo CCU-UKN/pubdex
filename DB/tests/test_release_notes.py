@@ -152,6 +152,27 @@ def test_an_incompatible_change_and_a_raised_floor_pass_when_the_notes_say_so(tm
     assert problems(root) == []
 
 
+def test_the_commit_that_adds_the_record_of_a_release_and_moves_version_passes(tmp_path: Path) -> None:
+    # The next pull request after a PubDex release (RELEASING.md, step 9): one
+    # commit adds the release's entry and dates its section, and also moves
+    # VERSION on, with a section of its own and a new schema change. The check
+    # compares the new version's section with the release just recorded.
+    second = ("0002_add_table", COMPATIBLE)
+    recorded = section("0.2.0", heading="## PubDex 0.2.0 — published 2026-12-01")
+    root = tree(tmp_path, version="0.3.0", changes=[FIRST, second], transform="1.5.4",
+                entries={"0.1.0": _entry("0.1.0"), "0.2.0": _entry("0.2.0", [FIRST], "1.5.4", "0.1.0")},
+                notes=changelog(section("0.3.0", schema="- `0002`, backward compatible: adds a table.",
+                                        ingestion="None.",
+                                        upgrade="An upgrade to 0.3.0 is supported from 0.2.0, the preceding "
+                                                "PubDex release, and from 0.1.0, the floor. The rollback is an "
+                                                "image rollback."),
+                                recorded))
+    result = check(root)
+    assert result.problems == []
+    assert result.summary.startswith("PubDex 0.3.0 against the preceding PubDex release 0.2.0: new schema changes "
+                                     "0002_add_table (backward compatible)"), result.summary
+
+
 def test_a_dated_heading_and_later_subsections_are_accepted(tmp_path: Path) -> None:
     root = tree(tmp_path, notes=changelog(section(heading="## PubDex 0.2.0 — published 2026-12-01")))
     assert problems(root) == []

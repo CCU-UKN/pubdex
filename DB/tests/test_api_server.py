@@ -10,8 +10,10 @@ from the child -- and only ask it for liveness, which needs no database.
 from __future__ import annotations
 
 import io
+import itertools
 import logging
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -19,7 +21,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, List, Set, Tuple
 
 import httpx
 import psycopg
@@ -31,17 +33,24 @@ from people_pubs.api import database, server
 from people_pubs.api.app import create_app
 from people_pubs.api.database import (
     APPLICATION_NAME,
-    CHECK_READ_SURFACE,
-    LIST_PUBLICATIONS,
-    PUBLICATION_FIELDS,
+    CHECK_SNAPSHOTS,
+    GET_COVERAGE,
+    GET_PERSON,
+    GET_PUBLICATION,
+    LIST_PEOPLE,
+    LIST_PEOPLE_BY_ORCID,
+    PERSON_COLUMNS,
+    PUBLICATION_COLUMNS,
+    SNAPSHOTS,
     DatabaseUnavailable,
+    PublicationFilters,
     ReadDatabase,
     ReadSurfaceUnavailable,
     connection_kwargs,
+    list_publications_query,
     unavailable_error,
 )
 from people_pubs.api.settings import Settings
-from people_pubs.sync.export_publications import EXPORT_COLUMNS
 
 DB_DIR = Path(__file__).resolve().parents[1]
 DSN = "host=db.example.org dbname=people_db user=app_readonly"
@@ -50,25 +59,153 @@ MARKER = "marker-value-81c3"
 
 # --- the queries -----------------------------------------------------------
 
-def test_the_service_returns_exactly_the_export_columns() -> None:
-    assert PUBLICATION_FIELDS == EXPORT_COLUMNS
+FILTER_VALUES = {"year_from": 2000, "year_to": 2020, "doi": "10.5555/x", "person": 7, "source": "crossref"}
+#: Every combination of the publication filters.
+ALL_FILTERS = [PublicationFilters(**{name: FILTER_VALUES[name] for name in names})
+               for names in itertools.chain.from_iterable(
+                   itertools.combinations(FILTER_VALUES, n) for n in range(len(FILTER_VALUES) + 1))]
+ALIASES = {"v": '"biblio"."api_v1_publications" v', "l": '"biblio"."api_v1_publication_people" l',
+           "p": '"biblio"."api_v1_people" p', "c": '"biblio"."api_v1_coverage" c'}
 
 
-@pytest.mark.parametrize("query", [LIST_PUBLICATIONS, CHECK_READ_SURFACE])
-def test_each_query_is_one_select_of_the_named_columns_from_the_snapshot(query) -> None:
-    text = query.as_string(None)
-    columns = ", ".join(f'"{name}"' for name in PUBLICATION_FIELDS)
-    assert text.startswith(f'SELECT {columns} FROM "biblio"."publications_canon_web"')
-    assert "*" not in text and ";" not in text
-    words = {word.upper() for word in text.replace(",", " ").split()}
+def _all_queries() -> List[str]:
+    queries = [list_publications_query(filters)[0] for filters in ALL_FILTERS]
+    queries += [GET_PUBLICATION, LIST_PEOPLE, LIST_PEOPLE_BY_ORCID, GET_PERSON, GET_COVERAGE, *CHECK_SNAPSHOTS]
+    return [query.as_string(None) for query in queries]
+
+
+def _columns(text: str) -> Set[Tuple[str, str]]:
+    """(alias, column) of every column the query names."""
+    quoted = {match for match in re.findall(r'"([a-z])"\."([a-z_]+)"', text)}
+    bare = {match for match in re.findall(r'\b([a-z])\.([a-z_]+)\b', text)}
+    return quoted | bare
+
+
+@pytest.mark.parametrize("text", _all_queries())
+def test_each_query_is_one_select_from_the_v1_snapshots(text: str) -> None:
+    assert text.startswith("SELECT ")
+    assert "*" not in text and ";" not in text and "--" not in text
+    words = {word.upper() for word in re.split(r"[\s,()]+", text)}
     assert not words & {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE",
-                        "GRANT", "REFRESH", "CALL", "DO", "COPY", "LOCK"}
+                        "GRANT", "REFRESH", "CALL", "DO", "COPY", "LOCK", "UNION", "WITH"}
+    relations = re.findall(r'"biblio"\."[a-z_0-9]+" [a-z]', text)
+    assert relations and set(relations) <= set(ALIASES.values())
+    # Every alias a column names is a relation of this query.
+    assert {alias for alias, _ in _columns(text)} <= {relation[-1] for relation in relations}
+    # Values are bound, never written into the SQL.
+    assert not re.search(r"'|\b[0-9]{2,}\b", text), text
 
 
-def test_the_page_query_takes_its_bounds_as_parameters() -> None:
-    text = LIST_PUBLICATIONS.as_string(None)
-    assert text.endswith("WHERE pub_id > %(after)s ORDER BY pub_id LIMIT %(limit)s")
-    assert CHECK_READ_SURFACE.as_string(None).endswith(" LIMIT 0")
+def test_the_snapshots_are_the_four_of_version_1() -> None:
+    assert [".".join(name) for name in SNAPSHOTS] == [
+        "biblio.api_v1_publications", "biblio.api_v1_publication_people", "biblio.api_v1_people",
+        "biblio.api_v1_coverage"]
+
+
+def test_readiness_reads_every_column_any_query_reads_from_each_snapshot_without_a_row() -> None:
+    assert len(CHECK_SNAPSHOTS) == len(SNAPSHOTS)
+    texts = [query.as_string(None) for query in CHECK_SNAPSHOTS]
+    for text, (schema_name, name) in zip(texts, SNAPSHOTS):
+        assert re.fullmatch(rf'SELECT .+ FROM "{schema_name}"\."{name}" [a-z] LIMIT 0', text), text
+    checked = set().union(*(_columns(text) for text in texts))
+    read = set().union(*(_columns(text) for text in _all_queries()))
+    assert read == checked
+    assert {column for alias, column in checked if alias == "v"} >= set(PUBLICATION_COLUMNS) | {"source_families"}
+    assert {column for alias, column in checked if alias == "p"} == set(PERSON_COLUMNS) | {"orcids"}
+
+
+@pytest.mark.parametrize("filters", ALL_FILTERS)
+def test_a_page_of_publications_adds_exactly_the_given_filters_and_reads_by_keyset(filters) -> None:
+    query, names = list_publications_query(filters)
+    text = query.as_string(None)
+    # The person condition first, beside its keyset; then the others.
+    given = [name for name in ("person", "year_from", "year_to", "doi", "source") if getattr(filters, name) is not None]
+    assert list(names) == given
+    expected = {
+        "person": "l.person_id = %(person)s",
+        "year_from": "v.year >= %(year_from)s",
+        "year_to": "v.year <= %(year_to)s",
+        "doi": "lower(v.doi) = lower(%(doi)s)",
+        "source": "v.source_families @> ARRAY[%(source)s]::text[]",
+    }
+    key = "l.pub_id" if filters.person is not None else "v.pub_id"
+    conditions = [f"{key} > %(after)s", *(expected[name] for name in given)]
+    assert text.endswith(f" WHERE {' AND '.join(conditions)} ORDER BY {key} LIMIT %(limit)s")
+    columns = ", ".join(f'"v"."{name}"' for name in PUBLICATION_COLUMNS)
+    if filters.person is None:
+        assert text.startswith(f'SELECT {columns} FROM "biblio"."api_v1_publications" v WHERE ')
+    else:
+        assert text.startswith(f'SELECT {columns} FROM "biblio"."api_v1_publication_people" l '
+                               'JOIN "biblio"."api_v1_publications" v ON v.pub_id = l.pub_id WHERE ')
+    assert set(re.findall(r"%\(([a-z_]+)\)s", text)) == {"after", "limit", *given}
+
+
+def test_the_other_queries_read_by_id_or_keyset() -> None:
+    person = ", ".join(f'"p"."{name}"' for name in PERSON_COLUMNS)
+    assert GET_PUBLICATION.as_string(None).endswith('FROM "biblio"."api_v1_publications" v WHERE v.pub_id = %(id)s')
+    assert LIST_PEOPLE.as_string(None) == (
+        f'SELECT {person} FROM "biblio"."api_v1_people" p WHERE p.person_id > %(after)s '
+        "ORDER BY p.person_id LIMIT %(limit)s")
+    assert LIST_PEOPLE_BY_ORCID.as_string(None) == (
+        f'SELECT {person} FROM "biblio"."api_v1_people" p WHERE p.person_id > %(after)s '
+        "AND p.orcids @> ARRAY[%(orcid)s]::text[] ORDER BY p.person_id LIMIT %(limit)s")
+    assert GET_PERSON.as_string(None) == f'SELECT {person} FROM "biblio"."api_v1_people" p WHERE p.person_id = %(id)s'
+    assert GET_COVERAGE.as_string(None) == 'SELECT "c"."metric", "c"."value" FROM "biblio"."api_v1_coverage" c'
+
+
+class _Recorder:
+    """A connection that records what is executed and returns no row."""
+
+    def __init__(self) -> None:
+        self.executed: List[tuple] = []
+
+    def execute(self, query, params=None):
+        self.executed.append((query.as_string(None), params))
+        return self
+
+    def fetchall(self):
+        return []
+
+    def fetchone(self):
+        return None
+
+
+@pytest.fixture
+def recorded(monkeypatch):
+    source = ReadDatabase(_settings())
+    conn = _Recorder()
+
+    @contextmanager
+    def session():
+        yield conn
+
+    monkeypatch.setattr(source, "_session", session)
+    return source, conn
+
+
+def test_each_read_binds_exactly_its_values(recorded) -> None:
+    source, conn = recorded
+    source.check()
+    assert [params for _, params in conn.executed] == [None] * len(CHECK_SNAPSHOTS)
+    conn.executed.clear()
+    source.list_publications(after=3, limit=26)
+    source.list_publications(after=0, limit=2, filters=PublicationFilters(person=7, source="orcid"))
+    source.get_publication(5)
+    source.list_people(after=1, limit=11)
+    source.list_people(after=0, limit=11, orcid="0000-0002-1825-0097")
+    source.get_person(9)
+    source.coverage()
+    assert [params for _, params in conn.executed] == [
+        {"after": 3, "limit": 26},
+        {"after": 0, "limit": 2, "person": 7, "source": "orcid"},
+        {"id": 5},
+        {"after": 1, "limit": 11},
+        {"after": 0, "limit": 11, "orcid": "0000-0002-1825-0097"},
+        {"id": 9},
+        None,
+    ]
+    assert conn.executed[3][0] == LIST_PEOPLE.as_string(None)
+    assert conn.executed[4][0] == LIST_PEOPLE_BY_ORCID.as_string(None)
 
 
 # --- failures ---------------------------------------------------------------
@@ -133,14 +270,16 @@ def test_an_unexpected_failure_passes_through_unchanged(monkeypatch) -> None:
 
 # --- the pool ---------------------------------------------------------------
 
-def test_every_session_is_read_only_with_a_statement_timeout_that_wins() -> None:
+def test_every_session_is_read_only_with_a_statement_timeout_and_custom_plans_that_win() -> None:
     kwargs = connection_kwargs(_settings(
-        dsn=DSN + " options='-c default_transaction_read_only=off -c statement_timeout=0'",
+        dsn=DSN + " options='-c default_transaction_read_only=off -c statement_timeout=0 "
+                  "-c plan_cache_mode=force_generic_plan'",
         statement_timeout_ms=1500,
     ))
     options = kwargs["options"].split(" -c ")
     # A later -c wins, so the service's settings come last.
-    assert options[-2:] == ["default_transaction_read_only=on", "statement_timeout=1500"]
+    assert options[-3:] == ["default_transaction_read_only=on", "statement_timeout=1500",
+                            "plan_cache_mode=force_custom_plan"]
     assert kwargs["options"].startswith("-c default_transaction_read_only=off")
     assert kwargs["autocommit"] is True
 
@@ -150,7 +289,8 @@ def test_the_connection_settings_are_complete_and_keep_the_password_separate() -
     assert kwargs["password"] == MARKER
     assert kwargs["connect_timeout"] == 2, "libpq waits at least two seconds"
     assert kwargs["application_name"] == APPLICATION_NAME
-    assert kwargs["options"] == "-c default_transaction_read_only=on -c statement_timeout=5000"
+    assert kwargs["options"] == ("-c default_transaction_read_only=on -c statement_timeout=5000 "
+                                 "-c plan_cache_mode=force_custom_plan")
     assert "password" not in connection_kwargs(_settings())
     assert connection_kwargs(_settings(db_wait_seconds=7.2))["connect_timeout"] == 8
     named = connection_kwargs(_settings(dsn=DSN + " application_name=reader"))

@@ -55,6 +55,7 @@ from people_pubs.sync.crossref_backfill import (
     merge_publications,
     merge_source_of_truth,
     title_similarity,
+    loser_field_provenance,
     update_publication_in_place,
     _clear_publication_doi,
 )
@@ -448,9 +449,12 @@ def backfill_one(
     stats.matched += 1
 
     dblp_doi = _extract_doi(info) or doi_norm or pub.doi
-    title = _info_title(info) or pub.title
-    venue = _info_venue(info) or pub.venue
-    year = _parse_year(info.get("year")) or pub.year
+    source_values = {"title": _info_title(info), "year": _parse_year(info.get("year")), "venue": _info_venue(info)}
+    title = source_values["title"] or pub.title
+    venue = source_values["venue"] or pub.venue
+    year = source_values["year"] or pub.year
+    # The fields DBLP supplied; the others pass the row's own back.
+    supplied_fields = {name for name, value in source_values.items() if value}
     is_preprint = guess_is_preprint({}, doi=dblp_doi, venue=venue, title=title)
 
     existing_sot = pub.source_of_truth or ""
@@ -492,6 +496,9 @@ def backfill_one(
                 raw_json_patch=raw_patch,
                 is_preprint=is_preprint,
                 dry_run=dry_run,
+                source="dblp",
+                supplied_fields=supplied_fields,
+                carried_provenance=loser_field_provenance(conn, pub, winner, dry_run=dry_run),
             )
             stats.updated += 1
             stats.merged += 1
@@ -528,6 +535,8 @@ def backfill_one(
         raw_json_patch=raw_patch,
         is_preprint=is_preprint,
         dry_run=dry_run,
+        source="dblp",
+        supplied_fields=supplied_fields,
     )
     stats.updated += 1
     _record_pub_changes(

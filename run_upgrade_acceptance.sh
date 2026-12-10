@@ -38,7 +38,9 @@
 #
 #   1. A to B1, the backward-compatible case: A on empty volumes, the
 #      demonstration ingested and its publication read over HTTP, every row
-#      stamped with A's transform version; a backup with the command of
+#      stamped with A's transform version, the read API's serving snapshots
+#      holding the publication with its internal author and the source of
+#      each of its title, year and venue; a backup with the command of
 #      DEPLOYMENT.md, "Backup and restore"; the switch to B1, whose schema
 #      upgrade applies the one schema change it adds and records it, with
 #      the read service ready and the publication still served; the
@@ -54,7 +56,7 @@
 #   4. switched back to A's images, A refuses the database -- its schema
 #      upgrade fails with the refusal in its log, so docker compose up --wait
 #      fails and the read service does not start; started alone, the read
-#      service answers /readyz and /v0/publications with 503 and the reason
+#      service answers /readyz and /v1/publications with 503 and the reason
 #      schema_not_supported; an ingestion command exits 1 with the message and
 #      writes nothing;
 #   5. the rollback by restore: docker compose down --volumes, then the
@@ -68,9 +70,16 @@
 #      application image carries, the demonstration ingested and served, its
 #      rows stamped with the transform version its record names; a backup;
 #      the switch to A, whose schema upgrade applies every schema change of
-#      A to that database; the rollback to the published images, an image
+#      A to that database and creates the read API's serving snapshots with
+#      their data: the publication with its internal author, every field's
+#      source unknown; the rollback to the published images, an image
 #      rollback: the published read service serves the publication on the
-#      upgraded schema.
+#      upgraded schema, and the read API's snapshots stay.
+#
+# Wherever a step reads the publication over HTTP, it asks the read API of
+# the release whose images run: GET /v0/publications of the published
+# releases up to 0.3.0, GET /v1/publications of A, B1, B2 and the releases
+# from 0.4.0 on (publications_path, DB/lib/compose_acceptance.sh).
 #
 # Last, it checks that no password of the run occurs in any output it kept
 # or printed, and cleans up as below, confirmed.
@@ -663,21 +672,30 @@ logged() { grep -qF -- "$2" "$LOGS/$1"; }  # logged <log name> <text>
 
 ready() { [ "$(http /readyz "$LOGS/readyz.json")" = 200 ]; }
 
-# served <file name>: the read service is ready and serves the
-# demonstration's publication, once.
+# served <PubDex version> <file name>: the read service is ready and serves
+# the demonstration's publication, once, with its internal author, in the
+# list of publications of that release's read API: v0's string of names or
+# v1's list of internal authors.
 SERVED_CHECK='
 import json, sys
 page = json.load(open(sys.argv[1], encoding="utf-8"))
 items = [item for item in page["items"] if item["doi"] == sys.argv[2]]
 assert len(items) == 1, page
-assert items[0]["title"] == "Synthetic Collective Behaviour Paper", items[0]
-assert items[0]["year"] == 2024, items[0]
+item = items[0]
+assert item["title"] == "Synthetic Collective Behaviour Paper", item
+assert item["year"] == 2024, item
+if sys.argv[3] == "/v0/publications":
+    assert "pub_id" in item and item["internal_authors"] == "Ada Example", item
+else:
+    assert "id" in item and [author["display_name"] for author in item["internal_authors"]] == ["Ada Example"], item
 '
 served() {
+  local path
+  path="$(publications_path "$1")"
   wait_until 60 ready || fail "GET /readyz did not answer 200: $(cat "$LOGS/readyz.json")"
-  [ "$(http '/v0/publications?limit=100' "$LOGS/$1")" = 200 ] || fail "GET /v0/publications did not answer 200"
-  isolated "$PY" -I -c "$SERVED_CHECK" "$LOGS/$1" "$DEMO_DOI" 2> "$LOGS/served.err" \
-    || { cat "$LOGS/served.err" >&2; fail "the read service does not serve the demonstration's publication $DEMO_DOI"; }
+  [ "$(http "$path?limit=100" "$LOGS/$2")" = 200 ] || fail "GET $path of PubDex $1 did not answer 200"
+  isolated "$PY" -I -c "$SERVED_CHECK" "$LOGS/$2" "$DEMO_DOI" "$path" 2> "$LOGS/served.err" \
+    || { cat "$LOGS/served.err" >&2; fail "PubDex $1's read service does not serve the demonstration's publication $DEMO_DOI at $path"; }
 }
 
 stamped() {  # stamped <transform version>: every row carries it
@@ -692,6 +710,44 @@ ingest_again() {  # ingest_again <log name>: the demonstration's payloads again,
   grep -q "fixture stage crossref: processed=1" "$LOGS/$1" || fail "the demonstration's Crossref payload was not processed again"
   bounded 120 dc run --rm -T ingest python -m people_pubs.sync.attribution_rules recompute --refresh-only \
       > "$LOGS/refresh-$1" 2>&1 || { mask < "$LOGS/refresh-$1" | tail -n 20 >&2; fail "the documented refresh failed"; }
+}
+
+# The read API's serving snapshots, as one line: how many of the four are
+# populated|the demonstration's publication's title|its internal authors|the
+# sources of its title, year and venue, - when unknown|its source families|
+# whether coverage counts the canonical list|its links to Ada Example.
+V1_SNAPSHOTS="'api_v1_publications', 'api_v1_publication_people', 'api_v1_people', 'api_v1_coverage'"
+v1_snapshots() {
+  sql "SELECT (SELECT count(*) FROM pg_matviews WHERE schemaname = 'biblio' AND ispopulated AND matviewname IN ($V1_SNAPSHOTS))
+    || '|' || v.title
+    || '|' || coalesce((SELECT string_agg(a.e ->> 'display_name', ',' ORDER BY a.n)
+                        FROM jsonb_array_elements(v.internal_authors) WITH ORDINALITY AS a(e, n)), '')
+    || '|' || concat_ws(',', coalesce(v.title_source, '-'), coalesce(v.year_source, '-'), coalesce(v.venue_source, '-'))
+    || '|' || array_to_string(v.source_families, '+')
+    || '|' || ((SELECT value FROM biblio.api_v1_coverage WHERE metric = 'total_canonical_publications')
+               = (SELECT count(*) FROM biblio.publications_canon_web))
+    || '|' || (SELECT count(*) FROM biblio.api_v1_publication_people l JOIN biblio.api_v1_people p USING (person_id)
+               WHERE l.pub_id = v.pub_id AND p.display_name = 'Ada Example')
+    FROM biblio.api_v1_publications v WHERE v.doi = '$DEMO_DOI'"
+}
+# v1_held <known|unknown> <log name>: the four are populated and hold the
+# demonstration's publication with its internal author, its two sources and
+# coverage that counts the canonical list; the source of each of its title,
+# year and venue is known (recorded by A's ingestion) or unknown (recorded by
+# none yet). Sets V1_SOURCES.
+v1_held() {
+  local line populated title authors sources families coverage linked
+  read_into line "the read API's serving snapshots" v1_snapshots
+  printf '%s\n' "$line" > "$LOGS/$2"
+  IFS='|' read -r populated title authors sources families coverage linked <<<"$line"
+  [ "$populated" = 4 ] && [ "$title" = "Synthetic Collective Behaviour Paper" ] && [ "$authors" = "Ada Example" ] \
+    && [ "$families" = "crossref+orcid" ] && [ "$coverage" = true ] && [ "$linked" = 1 ] \
+    || fail "the read API's serving snapshots do not hold $DEMO_DOI as defined: '$line'"
+  case "$1" in
+    known) [[ "$sources" != *-* ]] || fail "a field's source is unknown after A's ingestion: $sources" ;;
+    unknown) [ "$sources" = "-,-,-" ] || fail "a field's source is known before an ingestion recorded it: $sources" ;;
+  esac
+  V1_SOURCES="$sources"
 }
 
 transform_of() {  # transform_of <image>: its label pubdex.transform-version
@@ -746,9 +802,11 @@ logged schema-a.log "schema: the database holds the baseline and has had no sche
   && logged schema-a.log "schema: done: applied" || fail "A's schema upgrade did not apply its schema changes to the new database"
 read_into RECORD_A "the record of schema changes" schema_record
 bounded 300 dc run --rm demo > "$LOGS/demo-a.log" 2>&1 || { mask < "$LOGS/demo-a.log" | tail -n 20 >&2; fail "docker compose run --rm demo failed"; }
-served served-a.json
+served "$A_VERSION" served-a.json
 stamped "$A_TRANSFORM"
+v1_held known v1-a.log
 ok "docker compose up --wait, docker compose run --rm demo: A serves $DEMO_DOI, its rows stamped people_pubs/$A_TRANSFORM; record: $(tr '\n' ' ' <<<"$RECORD_A")"
+ok "the read API's four serving snapshots hold $DEMO_DOI with its internal author Ada Example; title, year and venue from $V1_SOURCES"
 read_into COUNTS_A "the verification query" counts
 backup
 ok "the backup of DEPLOYMENT.md, people_db.dump, mode 0600; the verification query counts $COUNTS_A"
@@ -763,12 +821,12 @@ logged schema-b1.log "schema: applying $compatible (backward compatible)" && log
 read_into RECORD_B1 "the record of schema changes" schema_record
 [ "$RECORD_B1" = "$RECORD_A"$'\n'"$((last_a + 1))|$compatible|true|$B1_VERSION" ] \
   || fail "after the upgrade to B1 the record is: $(tr '\n' ' ' <<<"$RECORD_B1")"
-served served-b1.json
+served "$B1_VERSION" served-b1.json
 stamped "$A_TRANSFORM"
 ok "B1's schema upgrade applied $compatible, recorded as backward compatible by $B1_VERSION; B1 is ready and serves $DEMO_DOI"
 ingest_again ingest-b1.log
 stamped "$B1_TRANSFORM"
-served served-b1-ingested.json
+served "$B1_VERSION" served-b1-ingested.json
 ok "the demonstration's payloads ingested again: every row carries B1's transform version people_pubs/$B1_TRANSFORM"
 
 # --- 2. the image rollback to A -------------------------------------------------------
@@ -780,11 +838,11 @@ logged schema-a-rollback.log "schema: the database also has 1 schema change of a
   && logged schema-a-rollback.log "schema: nothing to do: the database has every schema change of PubDex $A_VERSION" \
   || { mask < "$LOGS/schema-a-rollback.log" | tail -n 10 >&2; fail "A's schema upgrade did not accept B1's schema as it stands"; }
 [ "$(schema_record 2>/dev/null)" = "$RECORD_B1" ] || fail "the image rollback changed the record of schema changes"
-served served-a-rollback.json
+served "$A_VERSION" served-a-rollback.json
 ok "the schema stays: A's schema upgrade reports B1's backward-compatible change and has nothing to do; A is ready and serves $DEMO_DOI"
 ingest_again ingest-a-rollback.log
 stamped "$A_TRANSFORM"
-served served-a-rollback-ingested.json
+served "$A_VERSION" served-a-rollback-ingested.json
 ok "A's ingestion writes on B1's schema: every row carries A's transform version people_pubs/$A_TRANSFORM again"
 part_done "A to B1 and the image rollback"
 
@@ -800,15 +858,15 @@ logged schema-b2.log "schema: applying $incompatible (not backward compatible)" 
 read_into RECORD_B2 "the record of schema changes" schema_record
 [ "$RECORD_B2" = "$RECORD_B1"$'\n'"$((last_a + 2))|$incompatible|false|$B2_VERSION" ] \
   || fail "after the upgrade to B2 the record is: $(tr '\n' ' ' <<<"$RECORD_B2")"
-served served-b2.json
+served "$B2_VERSION" served-b2.json
 ok "B2's schema upgrade applied $incompatible, recorded as not backward compatible by $B2_VERSION; B2 is ready and serves $DEMO_DOI"
 ingest_again ingest-b2.log
 stamped "$B2_TRANSFORM"
-served served-b2-ingested.json
+served "$B2_VERSION" served-b2-ingested.json
 # Change a meaningful value after the backup; restoration must recover it.
 sql "UPDATE biblio.publications SET title = 'Changed after backup', year = 2025 WHERE doi = '$DEMO_DOI'; SELECT biblio.refresh_serving_snapshots()" \
   > "$LOGS/changed-values.log" || fail "could not change the post-backup values"
-[ "$(sql "SELECT test_overlay_title || '|' || year FROM biblio.publications_canon_web WHERE doi = '$DEMO_DOI'")" = 'Changed after backup|2025' ] \
+[ "$(sql "SELECT test_overlay_title || '|' || year FROM biblio.api_v1_publications WHERE doi = '$DEMO_DOI'")" = 'Changed after backup|2025' ] \
   || fail "B2's snapshot did not retain the changed values"
 
 # --- 4. A refuses B2's schema ---------------------------------------------------------
@@ -834,11 +892,11 @@ ok "docker compose up --wait fails: A's schema upgrade exits 1 with \"${refusal#
 bounded 120 dc run --rm --no-deps -T api python -c '
 import os, psycopg
 from people_pubs.api.settings import load_settings
-from people_pubs.api.database import CHECK_READ_SURFACE, connection_kwargs
+from people_pubs.api.database import CHECK_SNAPSHOTS, connection_kwargs
 settings = load_settings(os.environ)
 with psycopg.connect(settings.dsn, **connection_kwargs(settings)) as conn:
     try:
-        conn.execute(CHECK_READ_SURFACE)
+        conn.execute(CHECK_SNAPSHOTS[0])
     except psycopg.errors.UndefinedColumn as error:
         assert error.sqlstate == "42703" and "title" in str(error), error
         print("A query fails on the renamed title column: SQLSTATE 42703")
@@ -852,8 +910,8 @@ bounded 120 dc up --detach --no-deps api > "$LOGS/up-api-alone.log" 2>&1 \
 answered() { [ "$(http /readyz "$LOGS/readyz-refused.json")" != 000 ]; }
 wait_until 60 answered || fail "the read service started alone did not answer /readyz"
 [ "$(http /readyz "$LOGS/readyz-refused.json")" = 503 ] && [ "$(http /livez "$LOGS/livez-refused.json")" = 200 ] \
-  && [ "$(http /v0/publications "$LOGS/publications-refused.json")" = 503 ] \
-  || fail "A's read service on B2's schema: /readyz, /livez or /v0/publications did not answer 503, 200 and 503"
+  && [ "$(http "$(publications_path "$A_VERSION")" "$LOGS/publications-refused.json")" = 503 ] \
+  || fail "A's read service on B2's schema: /readyz, /livez or $(publications_path "$A_VERSION") did not answer 503, 200 and 503"
 isolated "$PY" -I - "$LOGS/readyz-refused.json" "$LOGS/publications-refused.json" "$incompatible" <<'PY' \
   || fail "A's read service does not explain its refusal as documented: $(cat "$LOGS/readyz-refused.json")"
 import json, sys
@@ -865,7 +923,7 @@ for message in (ready["message"], publications["error"]["message"]):
     assert f"not backward compatible: {change}" in message, message
     assert "python -m people_pubs.schema upgrade" in message, message
 PY
-ok "A's read service, started alone: /readyz and /v0/publications answer 503 schema_not_supported naming $incompatible, /livez 200"
+ok "A's read service, started alone: /readyz and $(publications_path "$A_VERSION") answer 503 schema_not_supported naming $incompatible, /livez 200"
 read_into before_hash "the rows' source provenance" provenance_hash
 status=0
 bounded 120 dc run --rm --no-deps -T ingest python -m people_pubs.sync.fixture_demo > "$LOGS/ingest-refused.out" \
@@ -890,7 +948,7 @@ logged schema-restored.log "schema: nothing to do: the database has every schema
 [ "$(schema_record 2>/dev/null)" = "$RECORD_A" ] || fail "the restored database records other schema changes than A's"
 [ "$(counts 2>/dev/null)" = "$COUNTS_A" ] || fail "after the restore the verification query counts other rows than before the dump"
 stamped "$A_TRANSFORM"
-served served-restored.json
+served "$A_VERSION" served-restored.json
 ok "restored into a new volume with A's images: nothing to do, A's record, the verification query counts $COUNTS_A, rows stamped people_pubs/$A_TRANSFORM, $DEMO_DOI served"
 down down-test-end.log --volumes
 part_done "A to B2 and the rollback by restore"
@@ -916,7 +974,7 @@ for version in "${PUBLISHED[@]}"; do
   up "up-$version.log"
   bounded 300 dc run --rm demo > "$LOGS/demo-$version.log" 2>&1 \
     || { mask < "$LOGS/demo-$version.log" | tail -n 20 >&2; fail "docker compose run --rm demo failed with $version"; }
-  served "served-$version.json"
+  served "$version" "served-$version.json"
   stamped "${PUBLISHED_TRANSFORM[$version]}"
   # A release without schema changes in its record, such as 0.1.0, leaves the
   # database at the baseline, without the record.
@@ -941,13 +999,17 @@ for version in "${PUBLISHED[@]}"; do
     [ "$(cut -d '|' -f 1,2 <<<"$upgraded")" = "$(cut -d '|' -f 1,2 <<<"$RECORD_A")" ] \
       || fail "after the upgrade from $version the record holds other schema changes than A's: $(tr '\n' ' ' <<<"$upgraded")"
   fi
-  served "served-a-from-$version.json"
+  served "$A_VERSION" "served-a-from-$version.json"
+  v1_held unknown "v1-a-from-$version.log"
   ok "A's schema upgrade brought $version's database to A's schema changes; A serves $DEMO_DOI"
+  ok "the schema upgrade created the read API's four serving snapshots with their data: $DEMO_DOI with Ada Example, every field's source unknown"
 
   step "Image rollback from A to $version: docker compose down, $version's deployment files and images, docker compose up --wait"
   switch_to "$app" "$postgres" "rollback-$version"
-  served "served-rollback-$version.json"
+  served "$version" "served-rollback-$version.json"
   [ "$(schema_record 2>/dev/null)" = "$upgraded" ] || fail "the image rollback to $version changed the record of schema changes"
+  [ "$(sql "SELECT count(*) FROM pg_matviews WHERE schemaname = 'biblio' AND matviewname IN ($V1_SNAPSHOTS)" 2>/dev/null)" = 4 ] \
+    || fail "the image rollback to $version did not leave the read API's serving snapshots in place"
   ok "PubDex $version's images, on A's schema, are ready and serve $DEMO_DOI"
   down "down-$version-end.log" --volumes
   part_done "$version to A and the image rollback"

@@ -158,12 +158,14 @@ def _build_publication_dict(
 
     # Title: prefer Crossref, then ORCID summary.
     title = None
+    title_source = "crossref"
     if cr_msg:
         titles = cr_msg.get("title") or []
         if isinstance(titles, list) and titles:
             title = titles[0]
     if not title:
         title = w.get("title")
+        title_source = "orcid"
 
     journal_name = None
     if cr_msg:
@@ -187,6 +189,8 @@ def _build_publication_dict(
         fallback_year = int(year)
 
     pub_date = pick_publication_date(cr_msg or {}, fallback_year)
+    # The year is Crossref's when Crossref states a date, else ORCID's.
+    year_source = "crossref" if pick_publication_date(cr_msg or {}, None) else "orcid"
 
     # Guess preprint status from Crossref + DOI + title.
     is_preprint = guess_is_preprint(cr_msg or {}, doi, journal_name, title)
@@ -201,6 +205,8 @@ def _build_publication_dict(
         "raw_orcid_json": raw_orcid_work,
         "raw_scholar_json": None,
         "is_preprint": is_preprint,
+        # Per field, the source family of the value above (field_provenance).
+        "field_sources": {"title": title_source, "year": year_source, "venue": "crossref"},
     }
 
 

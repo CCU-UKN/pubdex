@@ -1,4 +1,4 @@
--- Renames the title column of the read service's serving snapshot.
+-- Renames the title column of the read API's serving snapshot of publications.
 -- backward-compatible: no
 --
 -- A template of the test-only overlay, never part of a PubDex release, for
@@ -7,4 +7,4 @@
 -- title. B2's temporary application overlay reads test_overlay_title AS title
 -- instead, keeping the response interface while changing its SQL dependency.
 
-ALTER MATERIALIZED VIEW biblio.publications_canon_web RENAME COLUMN title TO test_overlay_title;
+ALTER MATERIALIZED VIEW biblio.api_v1_publications RENAME COLUMN title TO test_overlay_title;

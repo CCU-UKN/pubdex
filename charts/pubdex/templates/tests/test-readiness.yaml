@@ -1,7 +1,7 @@
 {{- /*
 The release's test, run by helm test: a pod with the application image that
 asks the read service through its Service for /readyz and for the first page
-of /v0/publications, and fails unless both answer 200 with JSON. It connects
+of /v1/publications, and fails unless both answer 200 with JSON. It connects
 to no database and mounts no credential. It carries the release's client
 label, so the read service's NetworkPolicy admits it as it admits any other
 client. Helm deletes it once it has passed; a failed test pod is kept for
@@ -47,14 +47,14 @@ spec:
         - |
           import json, sys, urllib.request
           base = sys.argv[1]
-          for path in ("/readyz", "/v0/publications?limit=1"):
+          for path in ("/readyz", "/v1/publications?limit=1"):
               with urllib.request.urlopen(base + path, timeout=10) as response:
                   body = json.load(response)
                   print(path, response.status, flush=True)
                   if response.status != 200:
                       sys.exit(f"{path} answered {response.status}")
           if not isinstance(body.get("items"), list):
-              sys.exit("/v0/publications served no list of items")
+              sys.exit("/v1/publications served no list of items")
         - {{ printf "http://%s:%d" (include "pubdex.apiName" .) (.Values.api.service.port | int64) | quote }}
       securityContext:
         {{- include "pubdex.containerSecurityContext" . | nindent 8 }}

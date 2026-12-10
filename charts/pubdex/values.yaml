@@ -34,8 +34,8 @@ image:
   registry: ghcr.io
   # Default: ccu-ukn/pubdex
   repository: ccu-ukn/pubdex
-  # Default: "0.3.0", the chart's appVersion.
-  tag: "0.3.0"
+  # Default: "0.4.0", the chart's appVersion.
+  tag: "0.4.0"
   # Default: empty; set the application digest from the release record.
   digest: ""
   # Always, IfNotPresent or Never. Default: IfNotPresent.
@@ -48,8 +48,8 @@ postgresImage:
   registry: ghcr.io
   # Default: ccu-ukn/pubdex-postgres
   repository: ccu-ukn/pubdex-postgres
-  # Default: "0.3.0"
-  tag: "0.3.0"
+  # Default: "0.4.0"
+  tag: "0.4.0"
   # Default: empty; set the PostgreSQL digest from the release record.
   digest: ""
   # Default: IfNotPresent.
@@ -304,9 +304,11 @@ schemaUpgrade:
       cpu: 50m
       memory: 128Mi
 
-# The read service: GET /v0/publications, /livez and /readyz, as
-# app_readonly. It has no authentication and no TLS; anything that can reach
-# its Service can read everything it serves (networkPolicy limits who can).
+# The read service: version 1 of the read API under /v1/ (publications,
+# internal people, source coverage and its OpenAPI document), /livez and
+# /readyz, as app_readonly. It has no authentication and no TLS; anything
+# that can reach its Service can read everything it serves (networkPolicy
+# limits who can).
 api:
   # Number of pods. Default: 1.
   #
@@ -417,7 +419,7 @@ ingestion:
 # The synthetic demonstration of QUICKSTART.md, as compose.yaml's demo
 # service runs it: the bundled roster, the bundled ORCID and Crossref
 # payloads -- no metadata-provider request -- and the fictional institute
-# they name as an attribution rule. GET /v0/publications then serves the DOI
+# they name as an attribution rule. GET /v1/publications then serves the DOI
 # 10.5555/pubdex-fixture-001.
 demo:
   # true: a Job <release>-demo runs it once, as a hook after helm install,

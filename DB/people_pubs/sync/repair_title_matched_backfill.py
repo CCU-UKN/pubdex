@@ -30,7 +30,7 @@ not come from the same bad match.
 
 The repair removes the Crossref payload from raw_json and the token
 `crossref` from source_of_truth, and restores the title from the independent
-source. It does not delete the publication, touch its DOI, or alter
+source, which field_provenance records as the title's source. It does not delete the publication, touch its DOI, or alter
 authorships. The backfill's timestamp raw_json.crossref_backfill and the
 payload's entries in source_provenance stay. A row whose source_of_truth is
 `crossref` alone cannot be repaired: the column may not be empty, so the
@@ -64,7 +64,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 import psycopg
 from psycopg.rows import dict_row
 
+from psycopg.types.json import Jsonb
+
 from people_pubs.db.connection import db_conn
+from people_pubs.db.publications import field_provenance_patch
 from people_pubs.sync.crossref_backfill import title_similarity
 
 LOGGER = logging.getLogger("people_pubs.repair_title_matched_backfill")
@@ -96,19 +99,27 @@ ORDER BY p.pub_id
 
 # Drops the payload and the token `crossref` of source_of_truth; other tokens
 # are left alone. NULLIF turns a source_of_truth of `crossref` alone into
-# NULL, which the column's NOT NULL refuses.
+# NULL, which the column's NOT NULL refuses. The restored title's field
+# provenance names the provider it came from; year and venue keep theirs.
 REPAIR_SQL = """
 UPDATE biblio.publications
 SET raw_json = raw_json - 'crossref',
-    title = COALESCE(%s, title),
+    title = COALESCE(%(title)s, title),
+    field_provenance = CASE
+      WHEN %(field_provenance)s::jsonb IS NULL THEN field_provenance
+      ELSE COALESCE(field_provenance, '{}'::jsonb) || %(field_provenance)s::jsonb
+    END,
     source_of_truth = NULLIF(
       array_to_string(
         array_remove(string_to_array(source_of_truth, '+'), 'crossref'),
         '+'),
       ''),
     updated_at = now()
-WHERE pub_id = %s
+WHERE pub_id = %(pub_id)s
 """
+
+#: The provider of each independent title, as field provenance names it.
+INDEPENDENT_SOURCES = (("orcid_title", "orcid"), ("openalex_title", "openalex"))
 
 
 def parse_pub_ids(value: str) -> Set[int]:
@@ -129,9 +140,17 @@ def parse_pub_ids(value: str) -> Set[int]:
     return {int(part) for part in value.replace(",", " ").split() if part}
 
 
+def independent_source(row: Dict[str, Any]) -> Optional[str]:
+    """The provider of independent_title(row): orcid, else openalex."""
+    for key, source in INDEPENDENT_SOURCES:
+        if (row.get(key) or "").strip():
+            return source
+    return None
+
+
 def independent_title(row: Dict[str, Any]) -> Optional[str]:
     """A title from a provider that was not keyed by the bad match."""
-    for key in ("orcid_title", "openalex_title"):
+    for key, _source in INDEPENDENT_SOURCES:
         value = (row.get(key) or "").strip()
         if value:
             return value
@@ -160,8 +179,14 @@ def repair_row(conn: psycopg.Connection, row: Dict[str, Any]) -> None:
     The statement runs in the rehearsal too; the caller commits it or rolls
     it back.
     """
+    title = row["independent_title"]
+    patch = field_provenance_patch({"title": title}, {"title": independent_source(row)}) if title else {}
     with conn.cursor() as cur:
-        cur.execute(REPAIR_SQL, (row["independent_title"], row["pub_id"]))
+        cur.execute(REPAIR_SQL, {
+            "title": title,
+            "field_provenance": Jsonb(patch) if patch else None,
+            "pub_id": row["pub_id"],
+        })
 
 
 def write_report(rows: Sequence[Dict[str, Any]], path: str) -> int:

@@ -3,8 +3,9 @@
 # run_stack_acceptance.sh and run_operator_acceptance.sh: commands run in a
 # cleared environment and within a time limit, output with the run's
 # passwords masked, the check of the run's own records for them, plain HTTP
-# requests to the read service, and the check that a stack mounts nothing
-# but its own volumes and secret files. Sourced, not run.
+# requests to the read service and the path of its list of publications in a
+# given PubDex release, and the check that a stack mounts nothing but its own
+# volumes and secret files. Sourced, not run.
 #
 # The sourcing script calls save_caller_environment before anything else
 # needs the caller's environment, and sets
@@ -146,6 +147,17 @@ print(f"{status:03d}")
 '
 http() {  # http <path> <file>
   isolated "$PY" -I -c "$HTTP_GET" "http://127.0.0.1:$PORT$1" "$2" 2>/dev/null || echo 000
+}
+
+# The read API's list of publications in PubDex <version>: /v0/publications
+# in PubDex 0.1 to 0.3, which serve version 0 of the read API, and
+# /v1/publications from 0.4.0 on. A test release, <version>-test.<name>,
+# serves what its version does.
+publications_path() {  # publications_path <PubDex version>
+  case "$1" in
+    0.[123].*) echo /v0/publications ;;
+    *) echo /v1/publications ;;
+  esac
 }
 
 # What the containers of Compose project <project> mount besides the

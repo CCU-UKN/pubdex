@@ -273,6 +273,7 @@ def run_semantic_search(
                         "is_preprint": bool(is_preprint),
                         "source_of_truth": sot,
                         "replace_source_of_truth": bool(rewrite_sot),
+                        "field_source": "semantic",
                     }
 
                     if no_db:

@@ -48,6 +48,7 @@ ALLOWLIST = {
     "DB/requirements.txt",
     *BUILD_SCRIPTS,
     "DB/people_pubs/**/*.py",
+    "DB/people_pubs/api/openapi.json",
     "DB/tests/fixtures/golden/README.md",
     "DB/tests/fixtures/golden/demo_roster_minimal.csv",
     "DB/tests/fixtures/golden/orcid_work_minimal.json",

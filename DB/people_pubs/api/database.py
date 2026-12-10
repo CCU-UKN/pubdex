@@ -1,13 +1,27 @@
 """
 people_pubs.api.database
 
-The read service's database access: one pool of read-only sessions and two
-fixed queries over the serving snapshot biblio.publications_canon_web.
+The read service's database access: one pool of read-only sessions and fixed
+queries over the serving snapshots of version 1 of the read API, which
+schema change 0008 creates and biblio.refresh_serving_snapshots() refreshes:
 
-Every session the pool opens runs with default_transaction_read_only=on and
-the configured statement_timeout, after any options the connection string
-sets, so neither can be configured away: even a role that could write cannot
-write through the service. The pool starts empty and opens connections when a
+  biblio.api_v1_publications        the canonical publications
+  biblio.api_v1_publication_people  (publication, internal author)
+  biblio.api_v1_people              the roster's internal people
+  biblio.api_v1_coverage            source coverage, (metric, value)
+
+Each query is composed from fixed fragments, chosen by which filters a
+request gives; every value is bound as a parameter, never written into the
+SQL. Pages are read by keyset: the rows with an id greater than after, in
+ascending id order, at most limit of them.
+
+Every session the pool opens runs with default_transaction_read_only=on, the
+configured statement_timeout and plan_cache_mode=force_custom_plan, after
+any options the connection string sets, so none of them can be configured
+away: even a role that could write cannot write through the service, and a
+statement the driver has prepared is still planned for each request's
+values, so a filter on a rare source family or year is not read with a plan
+made for a common one. The pool starts empty and opens connections when a
 request needs one, at most PEOPLE_PUBS_API_POOL_SIZE, and a request waits at
 most PEOPLE_PUBS_API_DB_WAIT_SECONDS for one. A connection the server has
 dropped, after a restart for example, is noticed when it is taken from the
@@ -23,9 +37,9 @@ the service reports:
 
   DatabaseUnavailable     no usable connection in time, or the query ran
                           out of time: "database_unavailable"
-  ReadSurfaceUnavailable  connected, but the snapshot, a column the service
+  ReadSurfaceUnavailable  connected, but a snapshot, a column the service
                           reads or the privilege to read it is missing, or
-                          the snapshot has not been populated:
+                          a snapshot has not been populated:
                           "read_surface_unavailable"
 
 Neither carries the database's message; the failure is logged by exception
@@ -36,7 +50,8 @@ from __future__ import annotations
 import logging
 import math
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Type
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 
 import psycopg
 from psycopg import errors, sql
@@ -48,11 +63,17 @@ from people_pubs.api.settings import Settings, parse_dsn
 
 LOGGER = logging.getLogger(__name__)
 
-#: The fields the service reads and returns: the columns of the CSV export
-#: (people_pubs.sync.export_publications), in the same order.
-PUBLICATION_FIELDS = ("pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors")
-#: The serving snapshot of the canonical list.
-READ_SURFACE = ("biblio", "publications_canon_web")
+#: The serving snapshots the service reads.
+PUBLICATIONS = ("biblio", "api_v1_publications")
+PUBLICATION_PEOPLE = ("biblio", "api_v1_publication_people")
+PEOPLE = ("biblio", "api_v1_people")
+COVERAGE = ("biblio", "api_v1_coverage")
+SNAPSHOTS = (PUBLICATIONS, PUBLICATION_PEOPLE, PEOPLE, COVERAGE)
+#: The columns a publication, a person and source coverage are served from.
+PUBLICATION_COLUMNS = ("pub_id", "doi", "title", "year", "venue", "title_source", "year_source", "venue_source",
+                       "internal_authors", "sources")
+PERSON_COLUMNS = ("person_id", "display_name", "orcid")
+COVERAGE_COLUMNS = ("metric", "value")
 #: Also the pool's name in log messages; shows in pg_stat_activity.
 APPLICATION_NAME = "people-pubs-api"
 #: How long the pool keeps retrying a connection it could not open before it
@@ -61,17 +82,79 @@ RECONNECT_TIMEOUT_SECONDS = 10.0
 #: How long closing the pool waits for its worker threads.
 CLOSE_TIMEOUT_SECONDS = 5.0
 
-_COLUMNS = sql.SQL(", ").join(sql.Identifier(name) for name in PUBLICATION_FIELDS)
-_RELATION = sql.Identifier(*READ_SURFACE)
-LIST_PUBLICATIONS = sql.SQL(
-    "SELECT {columns} FROM {relation} WHERE pub_id > %(after)s ORDER BY pub_id LIMIT %(limit)s"
-).format(columns=_COLUMNS, relation=_RELATION)
-#: Readiness: the exact column list from the exact relation, as the service's
-#: role, without reading a row. Fails on a missing schema, relation or column,
-#: a missing privilege and an unpopulated snapshot alike.
-CHECK_READ_SURFACE = sql.SQL("SELECT {columns} FROM {relation} LIMIT 0").format(
-    columns=_COLUMNS, relation=_RELATION
+
+@dataclass(frozen=True)
+class PublicationFilters:
+    """The filters of a page of publications, combined with AND; None leaves
+    one out. person is an internal person's id; source a source family."""
+
+    year_from: Optional[int] = None
+    year_to: Optional[int] = None
+    doi: Optional[str] = None
+    person: Optional[int] = None
+    source: Optional[str] = None
+
+
+_PUBLICATION_SELECT = sql.SQL(", ").join(sql.Identifier("v", name) for name in PUBLICATION_COLUMNS)
+_PERSON_SELECT = sql.SQL(", ").join(sql.Identifier("p", name) for name in PERSON_COLUMNS)
+_COVERAGE_SELECT = sql.SQL(", ").join(sql.Identifier("c", name) for name in COVERAGE_COLUMNS)
+_PUBLICATIONS = sql.SQL("{} v").format(sql.Identifier(*PUBLICATIONS))
+_PUBLICATION_PEOPLE = sql.SQL("{} l").format(sql.Identifier(*PUBLICATION_PEOPLE))
+_PEOPLE = sql.SQL("{} p").format(sql.Identifier(*PEOPLE))
+_COVERAGE = sql.SQL("{} c").format(sql.Identifier(*COVERAGE))
+
+#: The fragments of a page of publications. Without the person filter the
+#: page is read from the publications by their id; with it, from that
+#: person's (publication, person) rows by their unique index, joined to the
+#: publications.
+_FROM_PUBLICATIONS = (_PUBLICATIONS, sql.SQL("v.pub_id"))
+_FROM_PERSON = (sql.SQL("{} JOIN {} ON v.pub_id = l.pub_id").format(_PUBLICATION_PEOPLE, _PUBLICATIONS),
+                sql.SQL("l.pub_id"))
+_PUBLICATION_CONDITIONS = (
+    ("person", sql.SQL("l.person_id = %(person)s")),
+    ("year_from", sql.SQL("v.year >= %(year_from)s")),
+    ("year_to", sql.SQL("v.year <= %(year_to)s")),
+    ("doi", sql.SQL("lower(v.doi) = lower(%(doi)s)")),
+    ("source", sql.SQL("v.source_families @> ARRAY[%(source)s]::text[]")),
 )
+
+GET_PUBLICATION = sql.SQL("SELECT {} FROM {} WHERE v.pub_id = %(id)s").format(_PUBLICATION_SELECT, _PUBLICATIONS)
+LIST_PEOPLE = sql.SQL(
+    "SELECT {} FROM {} WHERE p.person_id > %(after)s ORDER BY p.person_id LIMIT %(limit)s"
+).format(_PERSON_SELECT, _PEOPLE)
+#: The people holding an ORCID iD: any of their iDs, not only the one served.
+LIST_PEOPLE_BY_ORCID = sql.SQL(
+    "SELECT {} FROM {} WHERE p.person_id > %(after)s AND p.orcids @> ARRAY[%(orcid)s]::text[] "
+    "ORDER BY p.person_id LIMIT %(limit)s"
+).format(_PERSON_SELECT, _PEOPLE)
+GET_PERSON = sql.SQL("SELECT {} FROM {} WHERE p.person_id = %(id)s").format(_PERSON_SELECT, _PEOPLE)
+GET_COVERAGE = sql.SQL("SELECT {} FROM {}").format(_COVERAGE_SELECT, _COVERAGE)
+
+#: Readiness: for each snapshot, every column any query reads from it, the
+#: filters' included, as the service's role, without reading a row. Fails on
+#: a missing schema, relation or column, a missing privilege and an
+#: unpopulated snapshot alike.
+CHECK_SNAPSHOTS = (
+    sql.SQL("SELECT {}, v.source_families FROM {} LIMIT 0").format(_PUBLICATION_SELECT, _PUBLICATIONS),
+    sql.SQL("SELECT l.pub_id, l.person_id FROM {} LIMIT 0").format(_PUBLICATION_PEOPLE),
+    sql.SQL("SELECT {}, p.orcids FROM {} LIMIT 0").format(_PERSON_SELECT, _PEOPLE),
+    sql.SQL("SELECT {} FROM {} LIMIT 0").format(_COVERAGE_SELECT, _COVERAGE),
+)
+
+
+def list_publications_query(filters: PublicationFilters) -> Tuple[sql.Composed, Tuple[str, ...]]:
+    """The query of a page of publications with these filters, and the names
+    of the filter parameters it binds besides after and limit."""
+    relation, key = _FROM_PERSON if filters.person is not None else _FROM_PUBLICATIONS
+    conditions = [sql.SQL("{} > %(after)s").format(key)]
+    names = []
+    for name, condition in _PUBLICATION_CONDITIONS:
+        if getattr(filters, name) is not None:
+            conditions.append(condition)
+            names.append(name)
+    query = sql.SQL("SELECT {columns} FROM {relation} WHERE {conditions} ORDER BY {key} LIMIT %(limit)s").format(
+        columns=_PUBLICATION_SELECT, relation=relation, conditions=sql.SQL(" AND ").join(conditions), key=key)
+    return query, tuple(names)
 
 
 class ReadUnavailable(Exception):
@@ -123,7 +206,8 @@ def connection_kwargs(settings: Settings) -> Dict[str, Any]:
     params = parse_dsn(settings.dsn)
     session = (
         "-c default_transaction_read_only=on "
-        f"-c statement_timeout={settings.statement_timeout_ms}"
+        f"-c statement_timeout={settings.statement_timeout_ms} "
+        "-c plan_cache_mode=force_custom_plan"
     )
     # A later -c wins, so these come after any options the string sets.
     options = " ".join(part for part in (str(params.get("options") or "").strip(), session) if part)
@@ -184,14 +268,43 @@ class ReadDatabase:
 
     def check(self) -> None:
         """Raise ReadUnavailable unless a connection is available in time and
-        the read surface can be read with it."""
+        every serving snapshot can be read with it."""
         with self._session() as conn:
-            conn.execute(CHECK_READ_SURFACE)
+            for query in CHECK_SNAPSHOTS:
+                conn.execute(query)
 
-    def list_publications(self, *, after: int, limit: int) -> List[Dict[str, Any]]:
-        """Up to limit snapshot rows with a pub_id greater than after, by pub_id."""
+    def list_publications(self, *, after: int, limit: int,
+                          filters: PublicationFilters = PublicationFilters()) -> List[Dict[str, Any]]:
+        """Up to limit publication rows matching filters, with a pub_id greater
+        than after, by pub_id."""
+        query, names = list_publications_query(filters)
+        params = {"after": after, "limit": limit, **{name: getattr(filters, name) for name in names}}
         with self._session() as conn:
-            return conn.execute(LIST_PUBLICATIONS, {"after": after, "limit": limit}).fetchall()
+            return conn.execute(query, params).fetchall()
+
+    def get_publication(self, pub_id: int) -> Optional[Dict[str, Any]]:
+        """The row of the canonical publication pub_id, or None."""
+        with self._session() as conn:
+            return conn.execute(GET_PUBLICATION, {"id": pub_id}).fetchone()
+
+    def list_people(self, *, after: int, limit: int, orcid: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Up to limit internal people, holding orcid if it is given, with a
+        person_id greater than after, by person_id."""
+        query, params = LIST_PEOPLE, {"after": after, "limit": limit}
+        if orcid is not None:
+            query, params = LIST_PEOPLE_BY_ORCID, {**params, "orcid": orcid}
+        with self._session() as conn:
+            return conn.execute(query, params).fetchall()
+
+    def get_person(self, person_id: int) -> Optional[Dict[str, Any]]:
+        """The row of the internal person person_id, or None."""
+        with self._session() as conn:
+            return conn.execute(GET_PERSON, {"id": person_id}).fetchone()
+
+    def coverage(self) -> List[Dict[str, Any]]:
+        """The (metric, value) rows of source coverage."""
+        with self._session() as conn:
+            return conn.execute(GET_COVERAGE).fetchall()
 
     @contextmanager
     def _session(self) -> Iterator[psycopg.Connection]:

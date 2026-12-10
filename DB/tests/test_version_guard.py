@@ -12,7 +12,7 @@ it.
 The comparison runs on fixture trees with a fake Git, which records each
 call and answers it: a VERSION that names no published PubDex release passes
 without Git; a published one passes when only unshipped files differ from its
-commit -- as on the record commit -- and fails, listing them, when a shipped
+commit -- as with a commit that adds its record -- and fails, listing them, when a shipped
 file differs or a shipped file is untracked; a missing commit, a directory
 that is not the top of a checkout and a failing git diff stop it with a
 message. The command line is run with a stub git on PATH, and without git.
@@ -219,6 +219,16 @@ def test_the_record_commit_of_a_published_release_passes(tmp_path: Path) -> None
     assert git.calls == [["rev-parse", "--show-toplevel"], ["cat-file", "-e", f"{COMMIT_020}^{{commit}}"],
                          ["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", COMMIT_020, "--"],
                          ["ls-files", "--others", "--exclude-standard", "-z"]]
+
+
+def test_a_commit_that_adds_the_record_and_moves_version_on_passes_without_git(tmp_path: Path) -> None:
+    # The next pull request after a PubDex release (RELEASING.md, step 9): the
+    # record of 0.2.0 and, in the same commit, VERSION moved on to 0.3.0 with
+    # shipped files changed. Only a VERSION that names a published release is
+    # compared.
+    git = FakeGit(changed=RECORD_COMMIT + ["VERSION", "Dockerfile", "DB/schema/0002_new.sql"])
+    result = check(tree(tmp_path, "0.3.0"), git=git)
+    assert result.passed and git.calls == []
 
 
 @pytest.mark.parametrize("path", [*BUILD_FILES, "charts/pubdex/values.yaml", "DB/people_pubs/schema.py",

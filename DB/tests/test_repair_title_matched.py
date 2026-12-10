@@ -21,6 +21,7 @@ import pytest
 from people_pubs.sync import repair_title_matched_backfill as repair
 from people_pubs.sync.repair_title_matched_backfill import (
     classify,
+    independent_source,
     independent_title,
     parse_args,
     parse_pub_ids,
@@ -40,6 +41,13 @@ def test_orcid_title_is_preferred_over_openalex():
     assert independent_title(row(orcid_title="A", openalex_title="B")) == "A"
     assert independent_title(row(openalex_title="B")) == "B"
     assert independent_title(row()) is None
+
+
+def test_the_independent_titles_provider_is_its_source():
+    assert independent_source(row(orcid_title="A", openalex_title="B")) == "orcid"
+    assert independent_source(row(openalex_title="B")) == "openalex"
+    assert independent_source(row(orcid_title="  ", openalex_title="B")) == "openalex"
+    assert independent_source(row()) is None
 
 
 def test_agreeing_title_is_left_alone():
@@ -148,7 +156,7 @@ class _Conn:
         self.events.append("rollback")
 
     def repaired(self):
-        return [params[1] for sql, params in self.statements if sql == repair.REPAIR_SQL]
+        return [params["pub_id"] for sql, params in self.statements if sql == repair.REPAIR_SQL]
 
 
 AFFECTED = [
@@ -197,7 +205,7 @@ def test_apply_commits_the_same_statements_and_names_the_refresh(monkeypatch, ca
     conn = _Conn(AFFECTED)
     text = _main(monkeypatch, caplog, conn, ["--repair", "--apply"])
     assert conn.repaired() == [1, 2]
-    restored = [params[0] for sql, params in conn.statements if sql == repair.REPAIR_SQL]
+    restored = [params["title"] for sql, params in conn.statements if sql == repair.REPAIR_SQL]
     assert restored == ["Design of synthetic flocking controllers", "Nest choice in Tundra-Steppe voles"]
     assert conn.events == ["commit"]
     assert repair.REFRESH_COMMAND in text
@@ -235,3 +243,17 @@ def test_the_repair_drops_the_payload_and_the_crossref_token_only():
     assert "array_remove(string_to_array(source_of_truth, '+'), 'crossref')" in sql
     assert "source_provenance" not in sql and "crossref_backfill" not in sql
     assert "doi" not in sql.lower(), "the DOI is never touched"
+    # The restored title's provenance is merged over the stored entries;
+    # year and venue are not written, so theirs stay.
+    assert "ELSE COALESCE(field_provenance, '{}'::jsonb) || %(field_provenance)s::jsonb" in sql
+    assert "year" not in sql and "venue" not in sql
+
+
+def test_the_repair_records_the_provider_of_the_restored_title(monkeypatch, caplog):
+    conn = _Conn(AFFECTED)
+    _main(monkeypatch, caplog, conn, ["--repair", "--apply"])
+    recorded = [params["field_provenance"].obj for sql, params in conn.statements if sql == repair.REPAIR_SQL]
+    assert recorded == [
+        {"title": {"source": "orcid", "value": "Design of synthetic flocking controllers"}},
+        {"title": {"source": "openalex", "value": "Nest choice in Tundra-Steppe voles"}},
+    ]

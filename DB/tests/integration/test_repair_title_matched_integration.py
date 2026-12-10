@@ -4,7 +4,8 @@ The Crossref backfill's title fallback can adopt another paper's metadata.
 These tests make such damage the way it arises, through the backfill itself
 with --title-fallback, and check that repair_title_matched_backfill lists it,
 rehearses its repair by running it and rolling it back, repairs it with
---apply (payload gone, title restored, DOI kept), and then lists nothing. A
+--apply (payload gone, title restored with its provider as its field
+provenance, year and venue keeping theirs, DOI kept), and then lists nothing. A
 row whose source_of_truth is `crossref` alone fails the rehearsal as it would
 fail --apply. A payload found through a followed DOI alias carries another
 DOI too, and is listed.
@@ -43,14 +44,25 @@ def _connect() -> psycopg.Connection:
     return psycopg.connect(_dsn(), row_factory=dict_row, autocommit=True)
 
 
+#: The source of each field, served only while the recorded value equals the
+#: stored one (schema change 0007).
+SERVED_SOURCES = ", ".join(
+    f"CASE WHEN field_provenance->'{f}'->'value' = to_jsonb({f}) "
+    f"THEN field_provenance->'{f}'->>'source' END AS {f}_source"
+    for f in ("title", "year", "venue")
+)
+
+
 def _row(pub_id: int) -> dict:
     with _connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT doi, title, source_of_truth, raw_json, source_provenance "
-            "FROM biblio.publications WHERE pub_id = %s",
+            "SELECT doi, title, source_of_truth, raw_json, source_provenance, field_provenance, "
+            + SERVED_SOURCES + " FROM biblio.publications WHERE pub_id = %s",
             (pub_id,),
         )
-        return cur.fetchone()
+        row = cur.fetchone()
+    row["served"] = {f: row.pop(f"{f}_source") for f in ("title", "year", "venue")}
+    return row
 
 
 def _listed(pub_ids: list[int]) -> dict:
@@ -129,6 +141,8 @@ def test_a_title_matched_row_is_reported_rehearsed_repaired_and_then_gone(monkey
         hit = _row(damaged)
         assert hit["title"] == OTHER_TITLE, "the fallback adopted the other paper's title"
         assert hit["doi"] == own_doi
+        # Crossref supplied all three, from the wrong record.
+        assert hit["served"] == {"title": "crossref", "year": "crossref", "venue": "crossref"}
 
         listed = _listed(ids)
         assert set(listed) == {damaged, sole}
@@ -158,6 +172,8 @@ def test_a_title_matched_row_is_reported_rehearsed_repaired_and_then_gone(monkey
         assert repair.REFRESH_COMMAND in caplog.text
         fixed = _row(damaged)
         assert fixed["title"] == OWN_TITLE and fixed["doi"] == own_doi
+        # The restored title is ORCID's; year and venue are not touched.
+        assert fixed["served"] == {"title": "orcid", "year": "crossref", "venue": "crossref"}
         assert "crossref" not in fixed["raw_json"] and "orcid" in fixed["raw_json"]
         assert "crossref" not in fixed["source_of_truth"].split("+")
         # The backfill's timestamp and the provenance entries stay.

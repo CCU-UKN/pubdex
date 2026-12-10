@@ -11,6 +11,18 @@ from __future__ import annotations
 # stamped into biblio.publications.source_provenance[*].transform_version.
 # It is not the release version of PubDex images and releases (VERSION in
 # the repository root).
+# 1.15.0 (2026-12-04): every write of a publication's title, year or venue
+# records in biblio.publications.field_provenance the source family that
+# supplied the value, with the value: the upsert of every search and import,
+# the backfills' in-place update, both duplicate merges and the repair of
+# title-matched backfills. A value kept from the stored row, or passed back
+# where the source has none, keeps its entry; ORCID works and the manual DOI
+# import record per field whether Crossref supplied the value; a duplicate
+# merge gives a value taken from the dropped record that record's entry.
+# The messages of attribution_rules and repair_internal_flags speak of the
+# serving snapshots in general, since biblio.refresh_serving_snapshots()
+# also refreshes the read API's.
+# Apart from this column and the stamp, importers write the same rows.
 # 1.14.0 (2026-12-03): the Crossref backfill stamps raw_json.crossref_backfill
 # with the time of the backfill alone. repair_title_matched_backfill lists
 # every row whose Crossref payload carries a DOI other than the row's own;
@@ -98,4 +110,4 @@ from __future__ import annotations
 # failures as retryable errors instead of completed no-payload lookups.
 # 1.1.0 (2026-07-17): new writer surface added; no importer transform
 # changed, so existing source_provenance stamps are unaffected.
-__version__ = "1.14.0"
+__version__ = "1.15.0"

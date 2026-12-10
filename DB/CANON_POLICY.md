@@ -5,7 +5,7 @@ the part of them the institution reports: the view
 `biblio.publications_canon`, which the export
 (`people_pubs.sync.export_publications`) reads, and its snapshot
 `biblio.publications_canon_web`, which the read service serves
-(`GET /v0/publications`). Which publications belong there is
+(`GET /v1/publications`, [`../API.md`](../API.md)). Which publications belong there is
 the institution's decision, held as data, not code:
 
 - the attribution rules say whose a publication is

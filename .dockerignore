@@ -5,9 +5,10 @@
 # installs it, the lock of psycopg-c's build tools and the four scripts that
 # fetch and install them during the build without being copied
 # (DB/fetch_verified.py, DB/install_pip.py, DB/install_locked.py and
-# DB/locked_files.py), the Python modules of the people_pubs package,
-# the three demonstration fixtures with their README, the four files of the
-# schema bootstrap in DB/init/, the schema changes in DB/schema/ (every .sql
+# DB/locked_files.py), the Python modules of the people_pubs package and the
+# read API's OpenAPI document (DB/people_pubs/api/openapi.json), the three
+# demonstration fixtures with their README, the four files of the schema
+# bootstrap in DB/init/, the schema changes in DB/schema/ (every .sql
 # file there, so that a new schema change needs no line of its own), the two
 # Compose files, create_secrets.sh, set_passwords.sh and the two licences.
 # Nothing else in the checkout reaches the build context or the image,
@@ -24,6 +25,7 @@
 !DB/install_locked.py
 !DB/locked_files.py
 !DB/people_pubs/**/*.py
+!DB/people_pubs/api/openapi.json
 !DB/tests/fixtures/golden/README.md
 !DB/tests/fixtures/golden/demo_roster_minimal.csv
 !DB/tests/fixtures/golden/orcid_work_minimal.json

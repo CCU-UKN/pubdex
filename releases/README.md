@@ -34,7 +34,7 @@ from.
 
 A PubDex release built with [`release.sh`](../release.sh) also has, next to
 `release.json`, three files its build and publish steps wrote, unchanged
-([`RELEASING.md`](../RELEASING.md), *The record commit*):
+([`RELEASING.md`](../RELEASING.md), *The record*):
 
 - `SHA256SUMS`: the SHA-256 of every file of the artifact set the build
   wrote — the source archive `pubdex-<version>-source.tar.gz`, the Helm

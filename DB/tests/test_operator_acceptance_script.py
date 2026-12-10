@@ -25,11 +25,13 @@ run_ci_suite.sh.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -593,3 +595,70 @@ def test_the_login_check_starts_no_schema_upgrade() -> None:
 def test_the_operator_acceptance_files_are_in_this_repository() -> None:
     assert os.access(SCRIPT, os.X_OK)
     assert (ROOT / "DB" / "lib" / "compose_acceptance.sh").is_file()
+
+
+DEMO_DOI = "10.5555/pubdex-fixture-001"
+INTERNAL_AUTHOR = "Zoë Synthetic"
+SOURCES = [{"source": family, "fetched_at": "2026-12-08T10:00:00+00:00", "transform_version": "people_pubs/1.15.0"}
+           for family in ("crossref", "orcid")]
+V1_ITEM = {
+    "id": 1, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+    "venue": "Journal of Synthetic Metadata", "internal_authors": [{"person_id": 1, "display_name": INTERNAL_AUTHOR}],
+    "sources": SOURCES, "field_provenance": {field: {"source": "crossref"} for field in ("title", "year", "venue")},
+}
+
+
+@pytest.mark.parametrize("items, accepted", [
+    ([V1_ITEM], True),
+    ([{"pub_id": 1, "doi": DEMO_DOI, "title": "Synthetic Collective Behaviour Paper", "year": 2024,
+       "venue": "Journal of Synthetic Metadata", "source_of_truth": "crossref+orcid",
+       "internal_authors": INTERNAL_AUTHOR}], False),
+    ([dict(V1_ITEM, internal_authors=[{"person_id": 1, "display_name": "Ada Example"}])], False),
+    ([dict(V1_ITEM, sources=SOURCES[::-1])], False),
+    ([dict(V1_ITEM, field_provenance={"title": None, "year": None, "venue": None})], False),
+    ([V1_ITEM, dict(V1_ITEM, id=2, doi="10.5555/other")], False),
+], ids=["v1", "v0", "another-author", "sources-out-of-order", "unknown-sources", "two-items"])
+def test_the_ingested_publication_is_checked_as_v1_serves_it(tmp_path: Path, items: list, accepted: bool) -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    program = re.search(r"<<'PY'\n(.*?)^PY$", text[text.index("\npublication_check() {"):], re.S | re.M).group(1)
+    page = tmp_path / "page.json"
+    page.write_text(json.dumps({"items": items, "limit": 100, "next_after": None}), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-I", "-", str(page), DEMO_DOI, INTERNAL_AUTHOR], input=program,
+                          capture_output=True, text=True, timeout=60)
+    assert (proc.returncode == 0) == accepted, proc.stderr
+    assert (json.loads(proc.stdout) == V1_ITEM) if accepted else proc.stdout == ""
+
+
+EXPORT_HEADER = "pub_id,doi,title,year,venue,source_of_truth,internal_authors\n"
+EXPORT_ROW = (f"1,{DEMO_DOI},Synthetic Collective Behaviour Paper,2024,Journal of Synthetic Metadata,"
+              f"crossref+orcid,{INTERNAL_AUTHOR}\n")
+
+
+@pytest.mark.parametrize("export, accepted", [
+    (EXPORT_HEADER + EXPORT_ROW, True),
+    (EXPORT_HEADER + EXPORT_ROW.replace("crossref+orcid", "orcid+crossref"), True),
+    (EXPORT_HEADER + EXPORT_ROW.replace("1,", "2,", 1), False),
+    (EXPORT_HEADER + EXPORT_ROW.replace("2024", "2023"), False),
+    (EXPORT_HEADER + EXPORT_ROW.replace("crossref+orcid", "crossref"), False),
+    (EXPORT_HEADER + EXPORT_ROW.replace(INTERNAL_AUTHOR, "Ada Example"), False),
+    (EXPORT_HEADER + EXPORT_ROW + EXPORT_ROW, False),
+    (EXPORT_HEADER, False),
+    ("id,doi,title,year,venue,sources,internal_authors\n" + EXPORT_ROW, False),
+], ids=["same", "sources-in-other-order", "other-id", "other-year", "one-source", "another-author", "two-rows",
+        "no-row", "other-columns"])
+def test_the_export_is_compared_column_by_column_with_the_served_item(tmp_path: Path, export: str,
+                                                                      accepted: bool) -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("\"$WORK/publications.csv\" \"$PUBLICATION\" <<'PY'")
+    program = re.search(r"<<'PY'[^\n]*\n(.*?)^PY$", text[start:], re.S | re.M).group(1)
+    path = tmp_path / "publications.csv"
+    path.write_text(export, encoding="utf-8", newline="")
+    proc = subprocess.run([sys.executable, "-I", "-", str(path), json.dumps(V1_ITEM)], input=program,
+                          capture_output=True, text=True, timeout=60)
+    assert (proc.returncode == 0) == accepted, proc.stderr
+
+
+def test_every_read_of_the_publication_asks_v1() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "/v0/" not in text
+    assert len(re.findall(r"http '/v1/publications\?limit=100'", text)) == 3, "served_unchanged, before and after the refresh"

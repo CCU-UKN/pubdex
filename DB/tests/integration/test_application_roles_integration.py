@@ -8,9 +8,10 @@ SET ROLE -- from then on every privilege check is that role's -- and use the
 permission model DB/init/ sets up, granting nothing themselves:
 
 - app_writer, the role routine ingestion runs as, writes a person, a
-  publication, an authorship, a name alias and author emails through the
-  package's own helpers, the emails through the SECURITY DEFINER functions of
-  the pii schema, and reads the result back through the documented views;
+  publication with its field provenance, an authorship, a name alias and
+  author emails through the package's own helpers, the emails through the
+  SECURITY DEFINER functions of the pii schema, and reads the result back
+  through the documented views;
   it may not read the pii tables directly or create objects;
 - app_readonly, the role for reporting and inspection, reads the documented
   views and may not write, read personal data, or call the pii functions;
@@ -31,7 +32,8 @@ permission model DB/init/ sets up, granting nothing themselves:
   upgrade adds to this database before the tests: app_readonly and app_writer
   may read it and nothing else of the schema pubdex, maintenance and PUBLIC
   nothing of it;
-- app_writer refreshes the two serving snapshots through
+- app_writer refreshes the six serving snapshots -- the canonical list, its
+  duplicate map and the read API's four -- through
   biblio.refresh_serving_snapshots(), which runs as their owner with a fixed
   search_path, and may neither refresh, alter nor drop them directly; no
   other role may execute the function.
@@ -128,7 +130,7 @@ def test_app_writer_runs_the_ingestion_writes_and_reads_them_back(created: dict)
         created["person_ids"].append(person_id)
         pub_id = upsert_publication(conn, {
             "doi": doi, "title": f"Role title {slug}", "year": 2024, "venue": "Journal of Synthetic Roles",
-            "raw_crossref_json": {"DOI": doi, "title": [f"Role title {slug}"]},
+            "raw_crossref_json": {"DOI": doi, "title": [f"Role title {slug}"]}, "field_source": "crossref",
         })
         assert pub_id is not None
         created["pub_ids"].append(pub_id)
@@ -146,9 +148,12 @@ def test_app_writer_runs_the_ingestion_writes_and_reads_them_back(created: dict)
         assert upsert_publication(conn, {"doi": doi, "title": f"Role title {slug}", "year": 2024}) == pub_id
 
         stored = conn.execute(
-            "SELECT title, year, source_of_truth FROM biblio.publications WHERE pub_id = %s", (pub_id,)
+            "SELECT title, year, source_of_truth, field_provenance FROM biblio.publications WHERE pub_id = %s",
+            (pub_id,),
         ).fetchone()
         assert (stored["title"], stored["year"]) == (f"Role title {slug}", 2024)
+        # The schema change's column is covered by the table's grants.
+        assert stored["field_provenance"]["title"] == {"source": "crossref", "value": f"Role title {slug}"}
         assert "crossref" in stored["source_of_truth"].split("+")
         assert _finds_person_case_insensitively(conn, person_id, f"ROLE EXAMPLE {slug.upper()}")
         curated = conn.execute(
@@ -373,7 +378,8 @@ def test_the_application_roles_read_the_record_of_schema_changes_and_nothing_els
     assert public == 0, "PUBLIC has no privilege on the schema pubdex"
 
 
-SNAPSHOTS = ("biblio.publication_dedup_map_web", "biblio.publications_canon_web")
+SNAPSHOTS = ("biblio.publication_dedup_map_web", "biblio.publications_canon_web", "biblio.api_v1_publications",
+             "biblio.api_v1_publication_people", "biblio.api_v1_people", "biblio.api_v1_coverage")
 REFRESH_FUNCTION = "biblio.refresh_serving_snapshots()"
 
 
@@ -397,6 +403,8 @@ def test_app_writer_refreshes_the_serving_snapshots_through_their_function_only(
             with conn.transaction():
                 conn.execute(f"SELECT {REFRESH_FUNCTION}")
             assert conn.execute(mapped, (pub_id,)).fetchone()["n"] == 1, "the refresh took the new publication in"
+            for snapshot in SNAPSHOTS:
+                conn.execute(f"SELECT * FROM {snapshot} LIMIT 1").fetchall()
 
             for snapshot in SNAPSHOTS:
                 assert _refused(conn, f"REFRESH MATERIALIZED VIEW CONCURRENTLY {snapshot}")
@@ -431,5 +439,5 @@ def test_the_refresh_function_runs_as_the_snapshots_owner_with_a_fixed_path() ->
         }
     assert function["definer"] is True
     assert function["config"] == ["search_path=pg_catalog, pg_temp"]
-    assert owners == {function["owner"]}, "the function runs as the owner of both snapshots"
+    assert owners == {function["owner"]}, "the function runs as the owner of every serving snapshot"
     assert sorted(function["executors"]) == sorted({function["owner"], "app_writer"})

@@ -4,8 +4,9 @@ The maintainer's procedure ends with a table, *What ran these commands*: one
 row for every block of shell commands of the page, in order, with a piece of
 the block, what ran it and notes. What ran it is one of: steps of stage 10
 (run_release_rehearsal.sh, the rehearsal of a PubDex release); stage 1
-(run_checks.sh); the suite itself; not run by the suite, for the suite's own
-prerequisites; or release only, for what only a real PubDex release runs.
+(run_checks.sh); stage 2 (the secrets check run_ci_suite.sh runs); the suite
+itself; not run by the suite, for the suite's own prerequisites; or release
+only, for what only a real PubDex release runs.
 These tests keep that table checkable without Docker:
 
 - each row matches its block;
@@ -16,7 +17,8 @@ These tests keep that table checkable without Docker:
   the block gives and the step does not, or the step gives and the block
   does not, is named in the row's notes;
 - a row of stage 1 names commands that run_checks.sh runs, or that a test
-  module the notes name runs;
+  module the notes name runs; a row of stage 2, the command run_ci_suite.sh
+  runs as stage 2;
 - a release-only row that publishes names the tests that cover publication;
 - every script and file a block names exists, and every option it gives to
   one of the repository's scripts is one that script knows.
@@ -37,6 +39,7 @@ from tests.test_kubernetes_guide import _steps_named
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE = ROOT / "RELEASING.md"
 SCRIPT = ROOT / "run_release_rehearsal.sh"
+SUITE = ROOT / "run_ci_suite.sh"
 STRATEGY = ROOT / "DB" / "TESTING_STRATEGY.md"
 TABLE = "\n## What ran these commands\n"
 STRATEGY_SECTION = "\n## The rehearsal of a PubDex release\n"
@@ -73,8 +76,8 @@ def _rows(table: str) -> list:
 def _kind(ran_by: str) -> str:
     if re.match(r"stage 10, steps? [0-9]", ran_by):
         return "stage 10"
-    if ran_by == "stage 1":
-        return "stage 1"
+    if ran_by in ("stage 1", "stage 2"):
+        return ran_by
     if ran_by in ("the suite", "not run by the suite", "release only"):
         return ran_by
     return ""
@@ -141,6 +144,13 @@ def _stage_1_runs(path: str, notes: str) -> bool:
     return False
 
 
+def _stage_2_runs(path: str) -> bool:
+    """Whether run_ci_suite.sh runs the program as stage 2."""
+    suite = SUITE.read_text(encoding="utf-8")
+    stage = re.search(r'(?ms)^run_stage 2 .*?(?=^run_stage [0-9])', suite)
+    return bool(stage) and re.search(rf'"\$ROOT/{re.escape(path)}"', stage.group(0)) is not None
+
+
 # ---------------------------------------------------------------------------
 # The table against the blocks, the tree and stage 10
 # ---------------------------------------------------------------------------
@@ -205,6 +215,11 @@ def _problems(text: str, steps: dict) -> list:
                 program = _program(line)[0]
                 if not _stage_1_runs(program, row["notes"]):
                     problems.append(f"{where}: stage 1 does not run {program}")
+        if kind == "stage 2":
+            for line in lines:
+                program = _program(line)[0]
+                if not _stage_2_runs(program):
+                    problems.append(f"{where}: stage 2 does not run {program}")
         if kind != "stage 10":
             continue
         named = _steps_named(row["ran_by"])
@@ -251,7 +266,9 @@ def test_every_block_has_its_row_and_each_row_says_truly_what_ran_it() -> None:
     before, table = _parts(_guide())
     rows = _rows(table)
     kinds = {_kind(row["ran_by"]) for row in rows}
-    assert {"stage 10", "stage 1", "the suite", "not run by the suite", "release only"} <= kinds, kinds
+    assert {"stage 10", "stage 1", "stage 2", "not run by the suite", "release only"} <= kinds, kinds
+    # The complete suite is the pull request's run, never a local gate.
+    assert not any(row["ran_by"] == "the suite" for row in rows), rows
     assert len(rows) == len(_blocks(before)) >= 12
 
 
@@ -284,9 +301,13 @@ def test_the_step_parser_reads_the_script() -> None:
         (("with `--test` and `--out`", "with `--test`"), "with --out, which the notes do not name"),
         (("./release.sh build --source <public repository URL>", "./release.sh build --sign --source <public repository URL>"),
          "release.sh has no option --sign"),
-        (("./release.sh setup               #", "./release.sh install             #"), "release.sh has no command 'install'"),
+        (("./release.sh setup\n", "./release.sh install\n"), "release.sh has no command 'install'"),
         (("| `./setup_venv.sh` | not run by the suite |", "| `./setup_venv.sh` | stage 1 |"), "stage 1 does not run ./setup_venv.sh"),
-        (("| `./run_ci_suite.sh --base` | the suite |", "| `./run_ci_suite.sh --base` | tested |"), "none of the known kinds"),
+        (("| `python3 check_secrets_and_local_config.py` | stage 2 |", "| `python3 check_secrets_and_local_config.py` | tested |"),
+         "none of the known kinds"),
+        (("| `python3 check_secrets_and_local_config.py` | stage 2 |", "| `python3 check_secrets_and_local_config.py` | stage 1 |"),
+         "stage 1 does not run check_secrets_and_local_config.py"),
+        (("| `./run_checks.sh` | stage 1 |", "| `./run_checks.sh` | stage 2 |"), "stage 2 does not run ./run_checks.sh"),
         (("`./release.sh publish` | release only | [`DB/tests/test_release_script.py`](DB/tests/test_release_script.py), in stage 1, runs",
           "`./release.sh publish` | release only | stage 1 runs"), "publishes, and does not name"),
         (("| `git clone --branch` |", "| `git clone --depth` |"), "not in its block"),

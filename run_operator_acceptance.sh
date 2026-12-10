@@ -47,7 +47,7 @@
 #      payloads for the roster's person they belong to, and checks that the
 #      read service serves the publication only after the documented refresh,
 #      with that person as its internal author, and that the documented export
-#      writes the same row to standard output;
+#      writes that publication, in the export's own columns, to standard output;
 #   6. overwrites the three password files in place and runs the commands of
 #      DEPLOYMENT.md, "Changing a password": set_passwords.sh, given the .env
 #      file's secrets directory, then the restart of the read service. New
@@ -498,8 +498,9 @@ wait_healthy() {  # wait_healthy <log name>: docker compose up --wait, which wai
     || { mask < "$WORK/$1" | tail -n 20 >&2; fail "docker compose up --wait did not see a healthy stack"; }
 }
 
-# publication_check <page file>: the ingested publication with the roster's
-# person as its internal author, or a failure; prints its fields as JSON.
+# publication_check <page file>: the ingested publication of a page of
+# GET /v1/publications, with the roster's person as its internal author, or a
+# failure; prints its fields as JSON.
 publication_check() {
   isolated "$PY" -I - "$1" "$DEMO_DOI" "$INTERNAL_AUTHOR" <<'PY'
 import json, sys
@@ -511,19 +512,25 @@ expected = {
     "title": "Synthetic Collective Behaviour Paper",
     "year": 2024,
     "venue": "Journal of Synthetic Metadata",
-    "internal_authors": sys.argv[3],
 }
-assert list(item) == ["pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors"], list(item)
+assert list(item) == ["id", "doi", "title", "year", "venue", "internal_authors", "sources", "field_provenance"], list(item)
 assert {key: item[key] for key in expected} == expected, item
-assert set(item["source_of_truth"].split("+")) == {"crossref", "orcid"}, item["source_of_truth"]
-assert isinstance(item["pub_id"], int) and page["next_after"] is None, page
+assert len(item["internal_authors"]) == 1, item["internal_authors"]
+author = item["internal_authors"][0]
+assert author["display_name"] == sys.argv[3] and isinstance(author["person_id"], int), author
+assert [source["source"] for source in item["sources"]] == ["crossref", "orcid"], item["sources"]
+assert all(source["fetched_at"] and source["transform_version"].startswith("people_pubs/")
+           for source in item["sources"]), item["sources"]
+# The Crossref payload, ingested after the ORCID one, supplied all three fields.
+assert item["field_provenance"] == {field: {"source": "crossref"} for field in ("title", "year", "venue")}, item
+assert isinstance(item["id"], int) and page["next_after"] is None, page
 print(json.dumps(item, ensure_ascii=True))
 PY
 }
 
 served_unchanged() {  # served_unchanged <file name>: the same publication, after a change
   wait_until 60 ready || fail "GET /readyz did not answer 200 again: $(cat "$WORK/readyz.json")"
-  [ "$(http '/v0/publications?limit=100' "$WORK/$1")" = 200 ] || fail "GET /v0/publications"
+  [ "$(http '/v1/publications?limit=100' "$WORK/$1")" = 200 ] || fail "GET /v1/publications"
   [ "$(publication_check "$WORK/$1" 2>/dev/null)" = "$PUBLICATION" ] || fail "the read service serves other records"
 }
 
@@ -697,10 +704,10 @@ routes_off_host='^default routes: [1-9]'
 [[ "$(tail -n 1 "$WORK/routes.log")" =~ $routes_off_host ]] || fail "an ingestion container has no route off the host: $(tail -n 1 "$WORK/routes.log")"
 ok "PostgreSQL and the ingestion containers are on the ordinary network, with a route off the host, as in a deployment"
 [ "$(http /livez "$WORK/livez.json")" = 200 ] && [ "$(http /readyz "$WORK/readyz.json")" = 200 ] \
-  && [ "$(http /v0/publications "$WORK/empty.json")" = 200 ] \
+  && [ "$(http /v1/publications "$WORK/empty.json")" = 200 ] \
   && [ "$(cat "$WORK/empty.json")" = '{"items":[],"limit":25,"next_after":null}' ] \
-  || fail "GET /livez, /readyz or /v0/publications on port $PORT"
-ok "GET /livez, /readyz and /v0/publications answer 200 on port $PORT, with an empty list"
+  || fail "GET /livez, /readyz or /v1/publications on port $PORT"
+ok "GET /livez, /readyz and /v1/publications answer 200 on port $PORT, with an empty list"
 
 # --- 4. a private roster on standard input ---------------------------------------------
 
@@ -784,17 +791,17 @@ grep -q "fixture stage orcid: processed=1 inserted=1" "$WORK/fixtures.log" \
   && grep -q "fixture stage crossref: processed=1 inserted=0 updated=1" "$WORK/fixtures.log" \
   || fail "the bundled ORCID and Crossref payloads were not ingested for the roster's person"
 ok "the attribution rule, then the bundled ORCID and Crossref payloads ingested as app_writer for the roster's person"
-[ "$(http '/v0/publications?limit=100' "$WORK/before-refresh.json")" = 200 ] \
+[ "$(http '/v1/publications?limit=100' "$WORK/before-refresh.json")" = 200 ] \
   && [ "$(cat "$WORK/before-refresh.json")" = '{"items":[],"limit":100,"next_after":null}' ] \
   || fail "the read service served the new publication before the refresh, or failed: $(cat "$WORK/before-refresh.json")"
 ok "before the refresh the read service still serves the empty snapshot"
 bounded 120 dc run --rm -T ingest python -m people_pubs.sync.attribution_rules recompute --refresh-only \
     > "$WORK/refresh.log" 2>&1 || { mask < "$WORK/refresh.log" | tail -n 20 >&2; fail "the documented refresh failed"; }
 grep -q "snapshots refreshed together: 1 canonical publications" "$WORK/refresh.log" || fail "the refresh did not publish one canonical publication"
-[ "$(http '/v0/publications?limit=100' "$WORK/publications.json")" = 200 ] || fail "GET /v0/publications after the refresh"
+[ "$(http '/v1/publications?limit=100' "$WORK/publications.json")" = 200 ] || fail "GET /v1/publications after the refresh"
 PUBLICATION="$(publication_check "$WORK/publications.json" 2> "$WORK/publication-check.err")" \
   || { cat "$WORK/publication-check.err" >&2; fail "the read service does not serve the ingested publication as expected"; }
-ok "after attribution_rules recompute --refresh-only, GET /v0/publications serves $DEMO_DOI with internal author $INTERNAL_AUTHOR"
+ok "after attribution_rules recompute --refresh-only, GET /v1/publications serves $DEMO_DOI with internal author $INTERNAL_AUTHOR, its sources crossref and orcid, title, year and venue from crossref"
 bounded 120 dc run --rm -T ingest python -m people_pubs.sync.export_publications \
     > "$WORK/publications.csv" 2> "$WORK/export.err" \
   || { mask < "$WORK/export.err" | tail -n 20 >&2; fail "the documented export failed"; }
@@ -804,8 +811,22 @@ import csv, json, sys
 text = open(sys.argv[1], encoding="utf-8", newline="").read()
 item = json.loads(sys.argv[2])
 rows = list(csv.reader(text.splitlines()))
-assert rows[0] == list(item), rows[0]
-assert rows[1:] == [["" if value is None else str(value) for value in item.values()]], rows[1:]
+# The export keeps its own columns; each is checked against the served item.
+header = ["pub_id", "doi", "title", "year", "venue", "source_of_truth", "internal_authors"]
+assert rows[0] == header, rows[0]
+assert len(rows) == 2, rows[1:]
+row = dict(zip(header, rows[1]))
+text_of = lambda value: "" if value is None else str(value)
+expected = {
+    "pub_id": text_of(item["id"]),
+    "doi": text_of(item["doi"]),
+    "title": text_of(item["title"]),
+    "year": text_of(item["year"]),
+    "venue": text_of(item["venue"]),
+    "internal_authors": ", ".join(sorted(author["display_name"] for author in item["internal_authors"])),
+}
+assert {name: row[name] for name in expected} == expected, row
+assert sorted(row["source_of_truth"].split("+")) == sorted(source["source"] for source in item["sources"]), row["source_of_truth"]
 PY
 ok "docker compose run --rm -T ingest ... export_publications > publications.csv wrote that publication's row, UTF-8, and nothing else"
 bounded 60 dc exec -T postgres psql -U postgres -d people_db -XAt -v ON_ERROR_STOP=1 \

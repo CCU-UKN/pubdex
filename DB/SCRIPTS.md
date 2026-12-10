@@ -212,7 +212,7 @@ docker compose up --wait                         # the one command that starts t
   and the log level — on the ordinary network; a synthetic roster of mode
   `0600` imported on standard input with `add_people --csv -
   --no-orcid-lookup`; an attribution rule, the bundled ORCID and Crossref
-  payloads through `fixture_demo`, the refresh, `GET /v0/publications` and
+  payloads through `fixture_demo`, the refresh, `GET /v1/publications` and
   the export; the three passwords changed with `set_passwords.sh`, the files
   overwritten in place and then replaced by rename, without a restart of
   PostgreSQL; a dump restored into a new stack after `docker compose down
@@ -510,13 +510,14 @@ Transaction boundaries and coordination with ingestion:
   caching a value computed from a snapshot older than the rule change it
   waited for. On the rare deadlock with a writer that already held row locks,
   the command retries the transaction.
-- **Transaction 2 — the snapshots.** `publication_dedup_map_web` and
-  `publications_canon_web` are refreshed inside one transaction, under the
-  same advisory lock as `./refresh_publications_canon_web.sh`, so readers
-  switch from the old pair to the new pair atomically. It is a separate
+- **Transaction 2 — the snapshots.** The serving snapshots
+  (`publication_dedup_map_web`, `publications_canon_web` and the read API's
+  `api_v1_*`) are refreshed inside one transaction, under the same advisory
+  lock as `./refresh_publications_canon_web.sh`, so readers switch from the
+  old snapshots to the new ones atomically. It is a separate
   transaction so the attribution lock is not held for the seconds a snapshot
-  rebuild takes on a large database. A failed refresh rolls both snapshots
-  back to their previous state; the committed rules and flags stay consistent
+  rebuild takes on a large database. A failed refresh rolls every snapshot
+  back to its previous state; the committed rules and flags stay consistent
   and only the served snapshots are stale — retry with
   `recompute --refresh-only` or `./refresh_publications_canon_web.sh`.
   Refreshing is idempotent. It runs through `biblio.refresh_serving_snapshots()`,
@@ -1228,18 +1229,21 @@ python -m people_pubs.sync.export_publications --output publications.csv
 python -m people_pubs.sync.export_publications > publications.csv   # stdout works too
 ```
 
-### Read service (preliminary HTTP API; read-only)
+### Read service (HTTP API; read-only)
 `DB/people_pubs/api/`
-- `python -m people_pubs.api` serves the canonical list from the snapshot
-  `biblio.publications_canon_web`: `GET /v0/publications` (bounded pages with
-  the export's columns, `limit` 1–100, `after` a `pub_id`), plus `GET /livez`
-  (process) and `GET /readyz` (database and snapshot usable). Everything under
-  `/v0/` is preliminary, with no compatibility promise.
+- `python -m people_pubs.api` serves version 1 of the read API from the
+  serving snapshots: the canonical publications, the internal people and
+  source coverage under `/v1/`, with its OpenAPI document at
+  `GET /v1/openapi.json`, plus `GET /livez` (process) and `GET /readyz`
+  (database, schema and serving snapshots usable).
+  [`../API.md`](../API.md) documents the API for its clients. It has no
+  authentication: whoever reaches it can read the publications and the
+  internal people's names and ORCID iDs.
 - Read-only by construction: no write path, read-only sessions, normally as
   `app_readonly`. It is configured by `PEOPLE_PUBS_API_*` variables only, the
   password from a file; it never reads `DB/.env` or the `PG*` variables and
   makes no metadata-provider request.
-- Settings, response format, errors and an example run: `README.md` §11.
+- Settings and an example run: `README.md` §11; response format and errors: `../API.md`.
 - `python -m people_pubs.api.probe` is its health check in a container: it
   asks the service on the same host for `/readyz` (`--live`: `/livez`) and
   exits with 0 on 200, with 1 and one line saying why otherwise.
